@@ -37,6 +37,7 @@ from controller_sdk.protocol import (
     atomic_write_bytes,
     atomic_write_json,
     read_json_retry,
+    read_shared_bytes,
 )
 from controller_sdk.snapshot import SnapshotUnavailableError
 from controller_sdk.telemetry_codec import (
@@ -154,14 +155,22 @@ class LiveMember:
         atomic_write_json(
             path, {**bindings, "run_id": self.request_id, "blocks": block_bindings}, durable=False
         )
+        self.started_at = first_frame.simulation_time
+        self.deadline = time.monotonic() + self.timeout
+        if self.process is None:
+            self.launch(env_names)
+
+    def launch(self, env_names: set[str], *, ready_path: Path | None = None) -> None:
         environment = member_environment(env_names, self.env)
         environment.pop("BUILDARENA_CONTROLLER_READY", None)
+        if ready_path is not None:
+            environment["BUILDARENA_CONTROLLER_READY"] = str(ready_path)
         environment.update({
             ENV_RUN_ID: self.request_id,
             ENV_MOD_DATA_DIR: str(self.protocol_dir),
             ENV_MACHINE_BSG: str(self.bsg),
             ENV_RUN_DIR: str(self.run_dir),
-            ENV_CONTROL_BINDINGS: str(path),
+            ENV_CONTROL_BINDINGS: str(self.run_dir / BINDINGS_FILE),
             ENV_CHANNEL_CATALOG: os.environ[ENV_CHANNEL_CATALOG],
             "BUILDARENA_MANUAL_CAMERA_COUNT": "0",
         })
@@ -178,8 +187,6 @@ class LiveMember:
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )
-        self.started_at = first_frame.simulation_time
-        self.deadline = time.monotonic() + self.timeout
 
     def finish(self, exit_code: int, current_time: float | None, error: str | None = None) -> None:
         self.exit_code = exit_code
@@ -212,8 +219,10 @@ class LiveMember:
         sequence = self.forwarded + 1
         path = self.protocol_dir / action_file_name(sequence)
         try:
-            raw = path.read_bytes()
-        except FileNotFoundError:
+            raw = read_shared_bytes(path)
+        except (FileNotFoundError, PermissionError):
+            # The controller publishes an immutable action. Poll the same
+            # sequence again if Windows is still releasing its publish handle.
             return False, False
         action = decode_action(raw)
         if action.sequence != sequence:
@@ -326,7 +335,17 @@ def run_live_batch(plan_path: Path) -> int:
     try:
         client = ControllerClient.from_environment(poll_interval=0.005)
         client.arm()
-        if ready_path := os.environ.get("BUILDARENA_CONTROLLER_READY"):
+        ready_path = os.environ.get("BUILDARENA_CONTROLLER_READY")
+        if ready_path:
+            from .run import _wait_controller_ready
+
+            pending = [(member, member.protocol_dir / "controller_ready.json") for member in members]
+            for member, path in pending:
+                member.launch(env_names, ready_path=path)
+            deadline = time.monotonic() + 12.0
+            for member, path in pending:
+                _wait_controller_ready(path, run_id=member.request_id, process=member.process,
+                                       timeout=max(0.0, deadline - time.monotonic()))
             atomic_write_json(
                 Path(ready_path),
                 {"schema": "buildarena.controller_ready.v1", "run_id": client.run_id},

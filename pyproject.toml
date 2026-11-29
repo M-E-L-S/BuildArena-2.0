@@ -16,3 +16,6 @@ dependencies = [
 
 [project.optional-dependencies]
 render = ["scipy>=1.13"]
+dashscope = [
+    "openai>=2.11,<3",
+]

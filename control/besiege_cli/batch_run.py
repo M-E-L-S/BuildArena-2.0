@@ -33,7 +33,8 @@ from .timeline import (
 )
 
 
-def dispatch_run(args: argparse.Namespace) -> int:
+def prepare_batch_args(args: argparse.Namespace) -> None:
+    """Resolve and fingerprint a submission before it enters the batch runner."""
     if args.batch_size < 2:
         raise ValueError("--batch-size must be at least 1.")
     if not math.isfinite(args.batch_spacing) or args.batch_spacing <= 0:
@@ -61,6 +62,10 @@ def dispatch_run(args: argparse.Namespace) -> int:
             datacache_dir() / "control_experiments" / (args.experiment or "unspecified") / "runs"
             / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}"
         )
+
+
+def dispatch_run(args: argparse.Namespace) -> int:
+    prepare_batch_args(args)
 
     # A batch has one sandbox, time base, recorder, and telemetry subscription.
     # Run features that require exclusive use of those services on the same queue.
@@ -122,12 +127,17 @@ def _run_individually(request: BatchRequest, env_names: set[str]) -> int:
         os.chdir(previous_dir)
 
 
-def execute_batch(requests: list[BatchRequest], batch_dir: Path, *,
-                  worker_env_names: tuple[str, ...] = ()) -> dict[str, int]:
+def execute_batch(
+    requests: list[BatchRequest], batch_dir: Path, *, worker_env_names: tuple[str, ...] = (),
+    require_shared: bool = False,
+) -> dict[str, int]:
     from .run import cmd_run
 
     # The process holding the queue lock may be a submitter from another group.
     env_names = set(worker_env_names).union(*(request.args.batch_env for request in requests))
+    if require_shared and len(requests) < 2:
+        raise ValueError("A shared simulation needs at least two valid submissions.")
+
     outcomes = {}
     members = []
     prepared = []
@@ -143,6 +153,11 @@ def execute_batch(requests: list[BatchRequest], batch_dir: Path, *,
         else:
             members.append(request)
             prepared.append((machine, events))
+    if require_shared and len(members) != len(requests):
+        for member in members:
+            _set_member_status(member, "failed", error="A member failed preparation; the shared simulation did not start.")
+            outcomes[member.request_id] = 1
+        return outcomes
     if not members:
         return outcomes
     if len(members) == 1:
@@ -159,6 +174,11 @@ def execute_batch(requests: list[BatchRequest], batch_dir: Path, *,
     try:
         placements = assemble_batch([machine for machine, _ in prepared], composite_bsg, spacing=first.batch_spacing)
     except ValueError as exc:
+        if require_shared:
+            for member in members:
+                _set_member_status(member, "failed", error=f"Shared machine could not be assembled: {exc}")
+                outcomes[member.request_id] = 1
+            return outcomes
         # Some BSG-level settings can only be applied to a whole game run.
         print(f"Shared machine could not be assembled ({exc}); running its members individually.", flush=True)
         for member in members:
