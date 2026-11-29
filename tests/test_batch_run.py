@@ -25,7 +25,8 @@ from besiege_cli.batch_queue import BatchRequest, coordinate_run
 from besiege_cli.batch_run import PHYSICS_STEP_SECONDS, _batch_timeline, _publish_results, _split_telemetry, execute_batch
 from besiege_cli.flat_level import load_flat_level
 from besiege_cli.machine import prepare_machine_bsg
-from controller_sdk.protocol import ENV_CHANNEL_CATALOG
+from controller_sdk.action_codec import encode_action
+from controller_sdk.protocol import ARMED_FLAG_FILE, ENV_CHANNEL_CATALOG
 
 
 SOURCE = """<Machine name="Sample" bsgVersion="1">
@@ -149,6 +150,20 @@ class BatchRunTests(unittest.TestCase):
                 self.assertEqual(environment.get("PULSE_SETTING"), values.get("PULSE_SETTING"))
                 self.assertNotIn("UNSET_SETTING", environment)
                 self.assertEqual(environment[ENV_CHANNEL_CATALOG], "catalog")
+
+    def test_live_relay_retries_a_temporarily_locked_action(self):
+        member = LiveMember("test", self.path / "controller.py", self.path, self.bsg, (0, 0, 0),
+                            {}, {}, frozenset(), 5, None, {}, channel_indices={1: 8})
+        member.protocol_dir.mkdir(parents=True)
+        (member.protocol_dir / ARMED_FLAG_FILE).touch()
+        action = encode_action([(1, 1.0)], sequence=1)
+        with patch("besiege_cli.batch_live.read_shared_bytes", side_effect=[PermissionError(), action]) as read:
+            self.assertEqual(member.accept_action(), (False, False))
+            self.assertEqual(member.forwarded, 0)
+            self.assertEqual(member.accept_action(), (True, False))
+            self.assertEqual(read.call_args_list[0], read.call_args_list[1])
+        self.assertEqual(member.forwarded, 1)
+        self.assertEqual(member.snapshot, [(8, 1.0)])
 
     def test_full_queue_returns_each_members_exit_code(self):
         def execute(members, batch_dir):

@@ -236,6 +236,8 @@ def _block_authoring_by_name() -> dict[str, tuple[int, dict[str, str]]]:
     return by_name
 
 class Block:
+    mapper_speed: float | None = None
+    mount_twist_deg: float = 0.0
     # Basic Block class for managing the block's geometry, collider, faces, and caption
     def __init__(self, block_dict: Dict, local_id: str, start_point: Face, collider_scale: int = 0.8, note: str = None, registry_path: Path | None = None):
         self.id = str(block_dict['id'])
@@ -539,6 +541,7 @@ class Block:
         """Twist the block clockwise relative to its rooted surface, angles in degrees"""
         # Map the angle to the range of -180 to 180
         angle = np.mod(angle, 360)
+        self.mount_twist_deg = round((self.mount_twist_deg + float(angle)) % 360, 6) % 360
         if angle > 180:
             angle -= 360
         # Compute the rotation matrix
@@ -581,6 +584,8 @@ class Block:
 
         data_node = XmlNode(tag="Data")
         data_text = self._render_data_payload()
+        if self.mapper_speed is not None:
+            data_text += f'<Single key="bmt-speed">{self.mapper_speed}</Single>'
         if data_text:
             data_node.text = data_text
 
@@ -1242,21 +1247,18 @@ class Machine:
         """
         Remove a block from the machine and the collision manager.
         """
-        # Remove block from blocks dict
-        block = self.blocks.pop(block_id)
-        # Remove collider from collision manager
-        self.collision_manager.remove_object(block.local_id)
-        # Set exposed face back to attachable
-        if block.start_point is not None:
-            block.start_point.sticky = True
-            block.start_point.att_to = None
-        for face in (face for face in block.faces.values() if face.att_to):
-            face.att_to.sticky = True
-            face.att_to.att_to = None
-        # Update machine prompt
-        remove_msg = f"You have successfully removed <ID {block.local_id}: {block.name}>."
-        
-        return remove_msg
+        block = self.blocks[block_id]
+        # Connectors use endpoints without registering a collider or occupying a mount.
+        if not isinstance(block, Connector):
+            self.collision_manager.remove_object(block.local_id)
+            if block.start_point is not None:
+                block.start_point.sticky = True
+                block.start_point.att_to = None
+            for face in (face for face in block.faces.values() if face.att_to):
+                face.att_to.sticky = True
+                face.att_to.att_to = None
+        del self.blocks[block_id]
+        return f"You have successfully removed <ID {block.local_id}: {block.name}>."
     
     @operation(placeholder="authored unique block names from the registry", group="build")
     def attach_block_to(self, base_block: Union[str, int], face: str, new_block: str, note: str = None):
@@ -1421,6 +1423,27 @@ class Machine:
             self.log_failed_operation("shift_block", error_message)
         return self.prompt
     
+    @operation(group="refine")
+    def set_mapper_speed(self, block_id: Union[str, int], value: float):
+        """Set the saved game speed multiplier of a Wheel (2) or Spinning Block (22).
+
+        This is a mapper setting, not a measured angular velocity. The game applies
+        its own slider bounds. Use flip_spin to change direction.
+        """
+        block = self.blocks.get(str(block_id))
+        if block is None or block.id not in {"2", "22"}:
+            error = "Only Wheel (2) and Spinning Block (22) expose this speed setting."
+        elif type(value) not in (float, int) or not 0 <= value <= float(np.finfo(np.float32).max):
+            error = "Expected a finite nonnegative single-precision game multiplier."
+        else:
+            block.mapper_speed = float(value)
+            self.update_prompt(pre_msg=f"Build ID {block_id}: bmt-speed={block.mapper_speed}")
+            self.record_op = True
+            return self.prompt
+        self.update_prompt(pre_msg=issue("set_mapper_speed", error, "Inspect the target build ID."))
+        self.log_failed_operation("set_mapper_speed", error)
+        return self.prompt
+
     @operation(group="refine")
     def flip_spin(self, block_id: Union[str, int]):
         """
@@ -1644,12 +1667,11 @@ class Machine:
         # Blocks
         blocks_node = XmlNode(tag="Blocks")
         first_key = next(k for k, b in self.blocks.items() if b.name == "Starting Block")
-        first_block = self.blocks.pop(first_key)
-        blocks_node.add(first_block.to_xml_node())
-        for block in self.blocks.values():
-            blocks_node.add(block.to_xml_node())
+        blocks_node.add(self.blocks[first_key].to_xml_node())
+        for block_id, block in self.blocks.items():
+            if block_id != first_key:
+                blocks_node.add(block.to_xml_node())
         root.add(blocks_node)
-        self.blocks[first_key] = first_block
 
         return BsgDocument(root=root).render()
     

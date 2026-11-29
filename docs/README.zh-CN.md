@@ -222,6 +222,92 @@ cd control
 uv run python -m besiege_cli --help
 ```
 
+### 验证百炼模型接入
+
+从仓库根目录运行以下命令，检查项目配置的百炼工作空间能否通过 `kimi-k3.1-pro` 返回完整的流式回复。
+
+```powershell
+uv run --extra dashscope python scripts/check_dashscope.py
+```
+
+脚本使用当前进程的 `DASHSCOPE_API_KEY`。如果没有设置，会在交互式终端中提示隐藏输入。
+输入的 Key 仅用于当次请求。看到 `DashScope OK` 表示模型已返回完整回复。此检查无需启动 Besiege。
+
+### 让 DeepSeek 自主搭建一次
+
+配置好 BuildArena 游戏路径和碰撞体数据后，从仓库根目录运行：
+
+```powershell
+uv run --extra dashscope python -m scripts.design_once
+```
+
+程序会创建一台只有起始方块的机器。模型通过 BuildArena MCP 查询和修改游戏方块，
+最多发起 32 次 API 请求。运行目录位于 `datacache/agent_designs/`，其中有 `.bsg`、
+两份建造历史、MCP 日志及 `design-run.json`。这个入口负责建造和导出，仿真使用单独的控制入口。
+
+投石机候选使用固定方块白名单 `0、1、2、5、7、9、15、16、22、30、35、36、41、63`。
+具体结构由模型选择。程序会在工具调用和最终 `.bsg` 导出后核对方块。
+Brace（ID 7）和 Spring（ID 9，单数）通过 `connect_blocks` 安装。工具参数按白名单精确匹配，皮筋名称 `Springs` 会被拒绝。
+
+在命令末尾加上 `--live-preview`，即可在 Besiege 的 `BARREN EXPANSE` 建造模式中
+看到起始方块和后续每次成功的结构变更。开始前请保存游戏里正在编辑的机器，因为预览会加载当前候选。
+预览失败时，终端会报告原因，设计流程仍会继续。
+
+### 在同一地图批量测试候选
+
+用一个 JSON 清单列出整组候选。每项包含 `bsg` 和 `controller`，路径相对于清单。
+一组十台就列十项。整组统一使用 Python 控制器或 JSON 时间线。
+
+```json
+[
+  {"bsg": "candidate_01.bsg", "controller": "candidate_01.json"},
+  {"bsg": "candidate_02.bsg", "controller": "candidate_02.json"}
+]
+```
+
+```powershell
+uv run python -m scripts.run_machine_batch .\batch.json --spacing 100
+```
+
+BuildArena 把这一组放在同一张地图的网格上，同时运行各自的控制器，并把遥测拆回每台的输出目录。
+任何一台在准备阶段不兼容时，整组在仿真开始前报告失败。`--spacing` 是水平间隔，
+按候选的运动范围设置，避免不同候选互相干扰。输出保存在 `datacache/machine_batches/`。
+
+### Agent 大搜索
+
+在配置好 ToolKit 的 BuildArena 仓库根目录运行。没有设置 `DASHSCOPE_API_KEY` 时，终端会提示隐藏输入。
+
+如果最后一轮已经建造完毕，但游戏仿真被中断，可运行 `python -m scripts.search_catapults --replay-final-round <已有搜索目录>`。补测命令直接读取已保存的机器和控制计划，仅为最后一轮缺分的候选补测，再按原搜索的入围规则做单台复测。补测保留旧试次，将新分数写入 `candidates.json`，并将三轮或多轮汇总写入 `replay_summary.json`。这个入口只运行游戏评测，跳过需要模型调用的新增修正。
+默认使用 `kimi-k3.1-pro`，推理强度设为 `low`。建造和结构修正通过流式工具调用完成，控制计划从流式回复正文读取 JSON。
+对照试验可通过 `--model qwen4-max` 或 `--model deepseek-v4.1-flash-1017` 指定模型。
+
+```powershell
+uv run --extra dashscope python -m scripts.search_catapults --rounds 1 --population 2 --live-preview
+uv run --extra dashscope python -m scripts.search_catapults --live-preview
+```
+
+第一条命令用于试跑。第二条默认运行 4 轮，每轮 10 个候选名额。模型逐轮调用 BuildArena 建造工具，并读取实际连接面和碰撞反馈。同一轮返回的多个操作按顺序执行，`--live-preview` 在这批操作结束后刷新一次游戏窗口。候选目录保留 `.bsg`、建造历史和 `mcp.log`。同一轮的合格候选会放在 `BARREN EXPANSE` 的同一张地图上仿真。每次仿真前重新进入沙盒，等控制器均就绪后才启动模拟。
+
+默认的 `--strategy diverse` 在首轮从空白独立建造。新探索名额依次分给高架、多支座、高架多支座、自由、自由，跨轮接续。以每轮 10 台为例，首轮按上述顺序循环两次。后续每轮最多用 5 个名额从已评分的不同构型各派生一个子代，其余名额继续探索。定向探索只参考既有候选的构型与观测摘要，自由探索和派生可以读取完整建造步骤。探索和派生按连接拓扑、框架高度（就近半格分档）和底层分组数识别重复。`--strategy independent` 和 `--strategy topk` 可用于无配额对照。所有策略共用方块白名单，并校验机器恰有一个 `Bomb Holder` 和一个 `Boulder`，且巨石直接安装在容器内部 `f2` 面的默认位置。
+
+在 `candidate.json` 中，`frame_target` 是分配的方向，`boulder_support.frame_shape` 是存档几何测量结果。框架高度取起始块和木质框架方块（ID 0、1、15、41、63）的存档位置的最高与最低高度之差，高架指标为至少 3 个游戏单位。底层取最低位置上方半格以内的框架方块，通过这些方块之间的直接建造连接计算分组数，至少两组视为多支座的几何指标。真实接地与承重仍需在游戏中观察。搜索结束后，`search_summary.json` 的 `exploration_frame_coverage` 按方向统计新探索名额、可测量数、形态达标数以及同时通过游戏首测或修正测评的数量。
+
+有可用按键通道时，控制计划至少要有一个 `value=1` 的激活事件。首次校验失败时，程序把失败原因交给模型并重新请求一次。两次都失败的候选会记为 `rejected`，原因见 `control_validation_errors`。只有缺少可用按键通道的构型可以使用空计划。
+
+新生成的高架候选还要求容器连接链上最近的运动关节高出固定底座最低方块至少 4 格，实测字段为 `joint_origin_above_base`。容器原点的起始高度和首条控制指令前的最低高度可在 `observations.holder_origin_height` 中查看。固定木框架方块相对起始块的最大位移记录在 `fixed_frame_motion`，包含峰值时刻和建造 ID。位置测量本身无法区分碰撞、弹性变形和连接断裂。
+
+交互建造时，`twist_block` 能改初始装配角，`set_mapper_speed` 能设置动力轮及旋转方块的游戏速度倍率。测得的首两帧相对角速度另记为 `initial_relative_rate_deg_per_s`。常规搜索在初测、修正复测和最终复测后请求简短的模型实验记录，同一批试次共用一次额外请求。每条记录随评分保存，并写到对应运行目录的 `reflection.json`；证据字段缺失或接口失败时记录 `reflection_status=unavailable`。纯存档补测模式无需模型。
+
+首测未达到有效投掷标准的已评分候选，获得一次局部修正机会。程序从它自己的建造历史恢复机器，只执行一条模型生成的结构操作，把通过校验的修正版组到同一张地图上复测。按键计划仍适用时按建造 ID 复用，通道不匹配时重新生成。程序优先保留能达到有效标准的版本，其次比较上升幅度。两版持平时保留原版。
+
+有效试次须达到巨石上升、与机体分离及落地的标准，并观察到容器相对底盘在竖直平面内至少转过 5°。计算该转角时，遥测窗口截止于巨石首次近地或巨石在容器坐标中偏移达到自身半径，取先发生者。水平转向和底盘、容器一起倾倒不会计入该转角。初筛按有效试次的游戏内水平位移排序。最多四个不同构型入围，各单台复测两次。默认策略在入围去重时也会区分框架高度和底层分组。根据单台复测有效率和有效试次的距离中位数，最终保留至多三个框架。判定基于平坦沙盒遥测和默认 8 秒的观测窗口。运行对照策略时，应保持 `--rounds`、`--population`、`--spacing` 和 `--duration` 一致。
+
+给下一轮的参考会带上 Boulder 的实测上升高度、首次接近地面的时刻和位移，以及计划的首个激活动作时间。遥测齐全时还会测量容器相对底座的总转角，分别报告首条指令前、首条指令到首次近地之间的变化。巨石在观测窗口内始终未接近地面时，总转角测到窗口结束。未达标的参考构型先比较上升幅度，持平时优先选巨石发生明显偏移前容器竖直平面转角较大的候选。模型用这些记录提出可以在下一次仿真中观察的结构变化。
+
+修正时模型还会看到 Starting Block 在首次近地前的水平位移和倾斜、承托方块到 Starting Block 的建造连接，以及 Boulder 在承托方块局部坐标中的相对位移。这些观测用来定位底盘和随动问题。
+
+每次搜索保存在 `datacache/catapult_search/`。`search_summary.json` 记录最后入选者，`candidates.json` 中每台的 `initial` 是首测，`repair` 保存修正版的构造及复测，`preferred_revision` 指明继续参加筛选的版本。入选者的 `.bsg` 指向实际通过复测的版本。`round_*`、`round_*_repair` 和 `verify_*` 分别保存同图首测、同图修正复测及单台复测的遥测。
+
 ## 挑战产物与提交
 
 请保留以下三份必需的建造产物：

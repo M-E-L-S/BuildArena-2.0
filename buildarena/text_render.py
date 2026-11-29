@@ -34,6 +34,9 @@ def block_structure(block, *, prefix=None):
     lines.append(f"  Position (build [East, North, Up]): {block.center_pos.coordinates}")
     lines.append(f"  Facing (build compass): {block.geo.rotation.caption}")
     lines.append(f"  Configuration (build): flipped={block.flipped}; telemetry_target={block.tracking}")
+    if block.id in {"2", "22"}:
+        speed = getattr(block, "mapper_speed", None)
+        lines.append(f"  Mapper speed: {speed if speed is not None else 'game default'} (set_mapper_speed)")
     if block.note:
         lines.append(f"  Note: {block.note}")
     return "\n".join(lines)
