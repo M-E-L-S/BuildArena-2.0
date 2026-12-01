@@ -84,6 +84,7 @@ class Placed:
     low: np.ndarray
     high: np.ndarray
     obj: object
+    joint_site: str | None = None
 
 
 def candidate_pairs(entries, tolerance=1e-8):
@@ -118,6 +119,19 @@ class Joint:
     other: int
     anchor: np.ndarray
     source: str
+    joint_site: str | None = None
+
+
+def joint_site(collider):
+    behaviours = collider.get("behaviour_types") or []
+    if "TriggerSetJoint2" in behaviours:
+        return "secondary"
+    if "TriggerSetJoint" in behaviours:
+        return "primary"
+    # Older dumps may only identify the prefab GameObject.
+    return {"TriggerForJoint": "primary", "TriggerForJoint2": "secondary"}.get(
+        collider.get("gameobject_name")
+    )
 
 
 class Model:
@@ -133,6 +147,7 @@ class Model:
         self.guids = {}
         self.build_ids = {}
         sites = []
+        triggers_by_owner = {}
         for index, node in enumerate(xml.findall("Blocks/Block")):
             kind = int(node.attrib["id"])
             guid = node.attrib["guid"].lower()
@@ -190,7 +205,11 @@ class Model:
                     solids.append(part)
                     meshes.append(mesh)
                 if target or trigger:
-                    sites.append((part.placed(np.eye(4)), "trigger" if trigger else "target"))
+                    placed = part.placed(np.eye(4))
+                    if trigger:
+                        placed.joint_site = joint_site(c)
+                        triggers_by_owner.setdefault(index, []).append(placed)
+                    sites.append((placed, "trigger" if trigger else "target"))
             if meshes:
                 # Compute in block-relative coordinates to avoid cancellation at remote spawn points.
                 combined = trimesh.util.concatenate(meshes)
@@ -212,17 +231,25 @@ class Model:
         for a, ka, b, kb in candidate_pairs(sites):
             if fcl.collide(a.obj, b.obj, fcl.CollisionRequest(), fcl.CollisionResult()):
                 site, target = (a, b) if ka == "trigger" else (b, a)
-                self.add_joint(site.owner, target.owner, (site.low + site.high) / 2, "trigger/addpoint")
+                self.add_joint(site.owner, target.owner, (site.low + site.high) / 2,
+                               "trigger/addpoint", site.joint_site)
         for owner, other, point in authored:
-            self.add_joint(self.guids[owner], self.guids[other], point, "authored")
+            index = self.guids[owner]
+            matches = [site for site in triggers_by_owner.get(index, ())
+                       if np.linalg.norm((site.low + site.high) / 2 - point) < 0.3]
+            matched_site = matches[0].joint_site if len(matches) == 1 else None
+            self.add_joint(index, self.guids[other], point, "authored", matched_site)
 
-    def add_joint(self, owner, other, anchor, source):
+    def add_joint(self, owner, other, anchor, source, joint_site=None):
         # One target can expose several addpoint volumes at the same mount.
         pair = tuple(sorted((owner, other)))
         mounts = self._mounts.setdefault(pair, [])
-        if any(np.linalg.norm(j.anchor - anchor) < (0.3 if source == "authored" else 1e-4) for j in mounts):
-            return
-        joint = Joint(owner, other, anchor, source)
+        for mount in mounts:
+            if np.linalg.norm(mount.anchor - anchor) < (0.3 if source == "authored" else 1e-4):
+                if source != "authored" and (mount.owner != owner or mount.joint_site != joint_site):
+                    mount.joint_site = "ambiguous"
+                return
+        joint = Joint(owner, other, anchor, source, joint_site)
         self.joints.append(joint)
         mounts.append(joint)
 
