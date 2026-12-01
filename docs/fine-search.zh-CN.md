@@ -38,6 +38,56 @@ Python 模块导出 `TEMPLATE = Template(key, space, build, control, evaluate)`�
 
 第一版以有限精度搜索。数值用 `Parameter.grid(low, high, step, default, description)` 声明，包含上下界，默认值须落在网格上。类别用 `Parameter(("a", "b"), "a", "含义")` 声明。每次候选都含所有参数；未点名的参数继承锚点值。参数联动在模板中实现，例如 `design["hub_offset"]` 同时写入两条符号相反的 `shift_block` 操作。这是 Agent 的规则落实到具体建造步骤的位置。
 
+`control/examples/` 下的模板都只是接口示例，不是大搜索组正式产出的机器或参数空间。实际流程中，大搜索应为每个候选固定模型提供自己的 `Template` 和 `space`；小搜索算法只消费该接口，不依赖任何示例里的参数名称或投石机结构。
+
+## 固定模型的 CMA-ES 小搜索
+
+当大搜索给出一个固定模型及参数表后，可用仓库级 CMA-ES 优化显式指定的有序数值参数。CMA-ES 不会自动选择参数：调用方必须通过 `vary` 或命令行 `--vary` 点名适合连续优化的参数。未点名的结构、类别和控制值保持参数表中的默认值。这样可避免把零件数量、安装面或控制模式误当成连续变量。
+
+下面仍以轮组模板演示调用方式；它只演示接口，真实任务应替换成大搜索输出的模板模块和参数名。
+
+~~~powershell
+..\.venv\Scripts\python.exe -m buildarena.search control.examples.wheel_fixture.template `
+  --out .local/wheel-cma --optimizer cma-es `
+  --generations 10 --population 6 --simulation-batch-size 3 `
+  --vary design.hub_offset control.pulse_s --seed 7
+~~~
+
+Python 接口为：
+
+~~~python
+from buildarena.search import run_cma_search
+
+result = run_cma_search(
+    TEMPLATE,
+    ".local/fixed-model-cma",
+    generations=10,
+    population_size=8,
+    simulation_batch_size=4,
+    vary=["control.release_s", "control.motor_speed"],
+    seed=7,
+)
+~~~
+
+执行顺序与大搜索/小搜索分工一致：
+
+1. 先用参数表默认值执行一次完整的 `build → control → evaluate` 验证。`build` 或 `control` 阶段抛出 `BuildRejected` 时不会启动该候选的物理仿真。
+2. 默认方案成功后，CMA-ES 才生成第一代候选。每一代先吸附到 `Parameter` 声明的合法网格，再经过同一模板生命周期和评分器。
+3. 成功候选用于更新均值、步长和完整协方差矩阵。矩阵维度等于 `vary` 中的参数数目，不限于二维。
+4. `build_rejected`、`run_error` 和意外异常都保留在 `search.json` 及对应 `trial-*` 目录。出现已知失败时返回 `needs_agent=true`，把控制权交还给 Agent 检查模型、参数表、日志或遥测，而不是伪造一个正常分数继续搜索。
+5. 相同模板标识、参数空间、种子和 CMA 配置可用同一输出目录续跑，也可提高 `generations` 上限追加代数。不同固定模型应使用不同目录，避免混合协方差状态和实验历史。
+
+停止原因包括：
+
+| `stop` | 含义 |
+|---|---|
+| `validation_failed` | 默认固定方案未通过建造、控制或运行验证，需要 Agent 处理。 |
+| `generation_complete_with_failures` | 本代有成功候选，也有失败候选；已用成功数据更新，但暂停供 Agent 检查。 |
+| `no_valid_candidates` | 本代没有有效评分；扩大下一代探测步长后暂停供 Agent 检查。 |
+| `generations` | 已完成指定代数。 |
+
+一次完整运行最多产生 `1 + generations × population` 次试验：前面的 `1` 是默认固定方案验证，不属于 CMA 代际。全部状态写入标准 `search.json`，无需投石机专用结果格式。
+
 实际游戏任务可在 `evaluate` 内调用下列适配器。它使用当前 Python 的 `besiege_cli run`，为本次试验单独建立 `simulation` 目录并保存 `cli.log`。`options` 可传原有 CLI 参数，`env` 可传模板控制器读取的环境变量。模板按任务读取遥测、验证完整性并返回分数。游戏路径、模组和遥测配置沿用仓库现有要求。[控制与遥测接口](../control/README.md)
 
 ~~~python
