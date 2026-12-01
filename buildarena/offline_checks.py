@@ -122,6 +122,27 @@ BREAK_LIMITS = {
     "Suspension": (15000, 15000), "Brace": (7700, 27500),
 }
 
+# Steam build 25434581, level0: TriggerSetJoint2.jointToCopy references a
+# separate ConfigurableJoint. Its breakForce and breakTorque are equal on
+# each of the following prefabs; primary joint values above can differ.
+SECONDARY_BREAK_LIMIT = {
+    "Axle": 35000, "BallJoint": 35000, "BigBarrel": 35000, "Buoyancy": 35000,
+    "CogLargeUnpowered": 35000, "CogMediumPowered": 35000, "CogMediumUnpowered": 35000,
+    "CornerWoodenBlock": 7000, "DoubleWoodenBlock": 35000, "FuelBarrel": 15000,
+    "FuelBarrelBig": 25000, "FuelCoupler": 15000, "FuelPump": 15000, "Hinge": 35000,
+    "Log": 70000, "ScalingBlock": 35000, "SingleWoodenBlock": 35000, "SteeringHinge": 35000,
+    "Swivel": 35000, "WoodenPole": 35000,
+}
+
+
+def break_limits(prefab, site):
+    if site == "secondary":
+        limit = SECONDARY_BREAK_LIMIT.get(prefab)
+        return (limit, limit) if limit is not None else None
+    if site == "ambiguous" or (site is None and prefab in SECONDARY_BREAK_LIMIT):
+        return None
+    return BREAK_LIMITS.get(prefab)
+
 
 class Loads:
     def __init__(self, model, cuts):
@@ -129,9 +150,9 @@ class Loads:
         self.rows = []
         for eid, e in enumerate(model.joints):
             interval = cuts.interval.get(eid)
-            limits = BREAK_LIMITS.get(model.bodies[e.owner].name)
+            limits = break_limits(model.bodies[e.owner].name, e.joint_site)
             self.rows.append(dict(blocks=[e.owner, e.other], anchor_xyz=e.anchor.tolist(), source=e.source,
-                                  detached_slice=interval, break_limits=limits,
+                                  detached_slice=interval, joint_site=e.joint_site, break_limits=limits,
                                   status="redundant_path" if interval is None else "unknown_load",
                                   peak_force=None, peak_torque=None, peak_utilization=None))
 

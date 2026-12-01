@@ -335,7 +335,9 @@ def assess_structure(machine: str | None = None, timeline: str | None = None,
                      gravity: float = 32.8) -> dict:
     """Offline fixed-root joint-load estimates, prefab threshold ratios and cut components.
     Same BSG/history, optional v2 timeline, ground and duration inputs as assess_collisions.
-    Redundant paths have unknown load sharing. detached_slice indexes detached_slice_order [start,end).
+    joint_site identifies the owner's primary or secondary mount when known. Unresolved dual-ended
+    mounts have null break_limits. Redundant paths have unknown load sharing.
+    detached_slice indexes detached_slice_order [start,end).
     """
     return assess(_physics_source(machine), "structure", timeline, duration_s, ground_y, gravity)
 

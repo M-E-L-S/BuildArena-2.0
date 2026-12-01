@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from buildarena.offline_checks import Cuts
-from buildarena.offline_model import Joint
+from buildarena.offline_model import Joint, Model
 from buildarena.offline_physics import assess
 
 
@@ -102,6 +102,54 @@ class PhysicsTests(unittest.TestCase):
         self.assertAlmostEqual(row["resting_load"]["force"], 60000)
         a, b = row["detached_slice"]
         self.assertEqual(result["detached_slice_order"][a:b], [1])
+
+    def test_wood_joint_limits_follow_trigger_when_block_is_reversed(self):
+        wood = self.add(2, (0, .5, 0))
+        pos = wood.find("Transform/Position")
+        rot = ET.SubElement(wood.find("Transform"), "Rotation", x="0", y="0", z="0", w="1")
+        primary = dict(primitive("sphere", layer=22, trigger=True), behaviour_types=["TriggerSetJoint"])
+        secondary = dict(primitive("sphere", center=(0, 2, 0), layer=22, trigger=True),
+                         gameobject_name="TriggerForJoint2")
+        solids = primitive(center=(0, 1, 0), size=(.2, 1.8, .2))
+        for prefab, first, second in (("DoubleWoodenBlock", 5500, 35000), ("SingleWoodenBlock", 6500, 35000),
+                                      ("WoodenPole", 5500, 35000), ("Log", 11000, 70000)):
+            self.prefabs[2] = dict(name=prefab, colliders=[secondary, solids, primary])
+            for site, limit, y, x, w in (("primary", first, ".5", "0", "1"),
+                                         ("secondary", second, "2.5", "1", "0")):
+                with self.subTest(prefab=prefab, site=site):
+                    pos.set("y", y)
+                    rot.set("x", x)
+                    rot.set("w", w)
+                    row, = self.run_check("structure", ground_y=-.5, gravity=15000)["connections"]
+                    self.assertEqual(row["joint_site"], site)
+                    self.assertEqual(row["break_limits"], (limit, limit))
+                    self.assertAlmostEqual(row["peak_utilization"], 15000 / limit)
+                    self.assertAlmostEqual(row["resting_load"]["utilization"], 15000 / limit)
+                    self.assertEqual(row["status"], "over_limit" if site == "primary" else "below_limit")
+
+    def test_authored_mount_with_and_without_identifiable_site(self):
+        self.prefabs[2] = dict(name="DoubleWoodenBlock", colliders=[
+            primitive(), dict(primitive("sphere", center=(0, 2, 0), layer=22, trigger=True),
+                              behaviour_types=["TriggerSetJoint2"])])
+        self.add(2, (0, 2, 0))
+        for anchor, expected in (([0, 4, 0], "secondary"), ([0, 3, 0], None)):
+            model = Model(self.machine, [("guid-1", "guid-0", np.array(anchor))])
+            with patch("buildarena.offline_physics.read_model", return_value=model):
+                row, = self.run_check("structure")["connections"]
+            self.assertEqual(row["joint_site"], expected)
+            self.assertEqual(row["break_limits"], (35000, 35000) if expected else None)
+            if expected is None:
+                self.assertEqual(row["status"], "unknown_threshold")
+
+    def test_coincident_reciprocal_triggers_do_not_guess_a_threshold(self):
+        trigger = dict(primitive("sphere", layer=22, trigger=True), gameobject_name="TriggerForJoint2")
+        self.prefabs[2] = dict(name="Log", colliders=[primitive(), trigger])
+        self.prefabs[0]["colliders"].append(dict(trigger, gameobject_name="TriggerForJoint"))
+        self.add(2)
+        row, = self.run_check("structure")["connections"]
+        self.assertEqual(row["joint_site"], "ambiguous")
+        self.assertIsNone(row["break_limits"])
+        self.assertEqual(row["status"], "unknown_threshold")
 
     def test_redundant_ground_contacts(self):
         self.prefabs[2]["colliders"][0] = primitive(center=(0, 0, .25), size=(.5, 1, .5))
