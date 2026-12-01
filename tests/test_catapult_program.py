@@ -13,6 +13,21 @@ def face(*, sticky=True, role="surface", normal=(1, 0, 0)):
 
 @unittest.skipUnless(importlib.util.find_spec("openai"), "DashScope extra is required")
 class CatapultProgramTests(unittest.TestCase):
+    def test_edit_step_label_does_not_allocate_or_shadow_a_block(self):
+        from scripts.catapult_program import resolve_operation
+
+        aliases = {"root": "1", "part": "4"}
+        for label in ("step_label", "root"):
+            operation, alias = resolve_operation(
+                {"op": "twist_block", "id": label, "params": {"block_id": "part", "angle": 30}}, aliases, 20,
+            )
+            self.assertEqual(operation, {"op": "twist_block", "params": {"block_id": "4", "angle": 30}})
+            self.assertIsNone(alias)
+        with self.assertRaisesRegex(ValueError, "unknown block name"):
+            resolve_operation({"op": "remove_block", "params": {"block_id": "step_label"}}, aliases, 21)
+        with self.assertRaisesRegex(ValueError, "already defined"):
+            resolve_operation({"op": "attach_block_to", "id": "part", "params": {}}, aliases, 21)
+
     def test_operation_reports_the_builder_error_before_the_logged_call(self):
         from scripts.catapult_program import attachment, execute_operation
 

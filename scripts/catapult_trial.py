@@ -105,12 +105,34 @@ def inspect_trial_machine(bsg: Path, catalog: Path, *, require_payload: bool = F
                     chain.append({"build_id": current.local_id, "block_name": current.name, "block_id": current.id})
                     point = current.start_point
                     current = blocks.get(str(point.local_id)) if point is not None else None
+                if require_payload:
+                    for child, parent in zip(chain, chain[1:]):
+                        if parent["block_id"] != "2":
+                            continue
+                        wheel = blocks[str(parent["build_id"])]
+                        mounted = blocks[str(child["build_id"])]
+                        face = wheel.faces[mounted.start_point.color]
+                        normal = face.normal.vec_abs.real
+                        gap = float((mounted.geo.position.real - face.center.real) @ normal) - mounted.root_offset
+                        if gap > 1e-4:
+                            raise ValueError(
+                                f"Wheel {wheel.local_id} face {face.color} and block {mounted.local_id} "
+                                f"have an outward mount offset of {gap:.4f} game units. "
+                                "The saved attachment history alone does not verify hub contact."
+                            )
                 support = {
                     "guid": exported_block.guid, "build_id": block.local_id, "block_name": block.name,
                     "mount_face": boulder.start_point.color,
                     "attachment_chain": chain, "connected_to_start": chain[-1]["block_id"] == "0",
                     "frame_shape": measure_frame(blocks, neighbors),
                 }
+                guids = {str(part.local_id): raw.guid.lower() for raw, part in pairs}
+                support["wheel_neighbors"] = [
+                    {"wheel": guids[key], "neighbor": guids[other],
+                     "wheel_build_id": key, "neighbor_build_id": other}
+                    for key, part in blocks.items() if part.id in {"2", "22"}
+                    for other in sorted(neighbors[key]) if blocks[other].id not in {"7", "9"}
+                ]
                 # Only walk fixed frame materials. A wooden block beyond a moving
                 # joint belongs to another assembly and may move by design.
                 root_key = next(k for k, part in blocks.items() if part.id == "0")
@@ -130,6 +152,8 @@ def inspect_trial_machine(bsg: Path, catalog: Path, *, require_payload: bool = F
                 support["frame_shape"]["joint_origin_above_base"] = None
                 support["mapper_speeds"] = {str(part.local_id): part.mapper_speed for _, part in pairs
                                            if part.mapper_speed is not None}
+                support["speed_targets"] = {str(part.local_id): {"guid": raw.guid, "type": part.name}
+                                            for raw, part in pairs if part.id in {"2", "22"}}
                 support["mount_twists_deg"] = {str(part.local_id): part.mount_twist_deg for _, part in pairs
                                               if part.mount_twist_deg}
                 if joint:
@@ -140,9 +164,9 @@ def inspect_trial_machine(bsg: Path, catalog: Path, *, require_payload: bool = F
     return fingerprint, channels, support, control_blocks
 
 
-def write_controller(path: Path, plan: dict, channels: list, duration: float) -> None:
+def write_controller(path: Path, plan: dict, channels: list, duration: float, speed_targets=None) -> None:
     events = plan.get("events")
-    if set(plan) != {"events"} or not isinstance(events, list) or len(events) > MAX_EVENTS:
+    if set(plan) - {"events", "speeds"} or not isinstance(events, list) or len(events) > MAX_EVENTS:
         raise ValueError(f"Controller must provide an events list of at most {MAX_EVENTS} entries.")
     permitted = {(channel.local_index, channel.channel) for channel in channels}
     used = set()
@@ -164,8 +188,17 @@ def write_controller(path: Path, plan: dict, channels: list, duration: float) ->
         raise ValueError("A controllable machine requires at least one control event with value=1.")
     resolved = resolve_timeline_events(events, channels)
     schedule = [(event["time"], event["block_guid"], event["channel"], event["value"]) for event in resolved]
+    speeds = plan.get("speeds", {})
+    if not isinstance(speeds, dict) or speeds.keys() != (speed_targets or {}).keys():
+        raise ValueError("Specify one speed for each listed build ID.")
+    sliders = []
+    for key, value in speeds.items():
+        if type(value) not in (int, float) or not 0 <= value <= 2:
+            raise ValueError("Choose a numeric speed multiplier in [0, 2].")
+        sliders.append((speed_targets[key]["guid"], "speed", float(value)))
+    extra = f", {sliders!r}" if sliders else ""
     body = (CONTROL_ROOT / "catapult_trial_controller.py").read_text(encoding="utf-8")
-    path.write_text(f"{body}\n\nif __name__ == '__main__':\n    run({schedule!r}, {float(duration)!r})\n", encoding="utf-8")
+    path.write_text(f"{body}\n\nif __name__ == '__main__':\n    run({schedule!r}, {float(duration)!r}{extra})\n", encoding="utf-8")
 
 
 @lru_cache(maxsize=1)

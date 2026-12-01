@@ -212,6 +212,15 @@ def score_run(machine, trajectory):
     return score_trajectory(machine, trajectory, ground_y=y, ground_bounds=bounds)
 
 
+def score_controlled_run(machine, trajectory, first_input):
+    """Apply the native Superflat template's first-input eligibility rule."""
+    result = score_run(machine, trajectory)
+    landing = result.metrics["landing"]
+    if first_input is not None and landing is not None and landing[0] <= first_input:
+        raise RunFailed("Payload landed before the first control input", metrics=result.metrics)
+    return result
+
+
 def evaluate(machine, controller, folder, *, flat_level=None, native_level=None):
     """Template.evaluate for a sandbox or a flat custom level."""
     options = ["--reload-sandbox", "--recorder-hz", "50", "--post-completion-hold", "10"]

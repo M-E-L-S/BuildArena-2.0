@@ -1,6 +1,8 @@
 """Exercise the DashScope text requests through the OpenAI SDK without network access."""
 
 import importlib.util
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,11 +13,27 @@ from unittest.mock import AsyncMock
 
 @unittest.skipUnless(importlib.util.find_spec("openai"), "DashScope extra is required")
 class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
-    async def test_default_kimi_uses_streaming_without_a_thinking_override(self):
-        await self.check_streamed_control_plan("kimi-k3.1-pro", thinking=None, use_default=True)
+    async def test_qwen_truncated_tool_call_is_discarded_before_retry(self):
+        from unittest.mock import patch
+        from scripts.check_dashscope import Completion, QWEN_MODEL
+        from scripts.design_once import design
 
-    async def test_qwen_override_keeps_streaming_and_enables_thinking(self):
-        await self.check_streamed_control_plan("qwen4-max", thinking=True)
+        session = SimpleNamespace(call_tool=AsyncMock())
+        report = {"api_requests": 0, "tool_calls": 0}
+        replies = [Completion(QWEN_MODEL, {"tool_calls": [{"id": "incomplete"}]}, "length"),
+                   Completion(QWEN_MODEL, {"content": "complete"}, "stop")]
+        with patch("scripts.design_once.request_completion", new_callable=AsyncMock) as api:
+            api.side_effect = replies
+            self.assertEqual(await design(session, object(), [], "state", report, None, {}, model=QWEN_MODEL), "stop")
+        self.assertEqual([c.kwargs["max_tokens"] for c in api.await_args_list], [8192, 16384])
+        self.assertEqual(report["truncated_requests"], [1])
+        session.call_tool.assert_not_awaited()
+
+    async def test_kimi_override_uses_streaming_without_a_thinking_override(self):
+        await self.check_streamed_control_plan("kimi-k3.1-pro", thinking=None)
+
+    async def test_default_qwen_keeps_streaming_and_enables_thinking(self):
+        await self.check_streamed_control_plan("qwen3.8-flash", thinking=True, use_default=True)
 
     async def check_streamed_control_plan(self, model, *, thinking, use_default=False):
         import httpx
@@ -53,14 +71,25 @@ class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
                 history = Path(directory) / "build.json"
                 history.write_text("[]", encoding="utf-8")
                 model_override = {} if use_default else {"model": model}
-                plan = await plan_controls(client, [channel], history, "", 8.0, **model_override)
+                with redirect_stdout(StringIO()) as output:
+                    plan = await plan_controls(client, [channel], history, "", 8.0, **model_override)
+                if use_default:
+                    self.assertIn("思考过程====================\nThis is separate", output.getvalue())
+                    self.assertIn('完整回复====================\n{"events"', output.getvalue())
         self.assertEqual(plan, {"events": [{"time": 1, "block": 2, "channel": "left", "value": 1}]})
 
     async def test_kimi_batches_tool_calls_and_returns_reasoning_to_the_next_turn(self):
+        await self.check_tool_round_trip("kimi-k3.1-pro")
+
+    async def test_qwen_batches_tool_calls_and_returns_reasoning_to_the_next_turn(self):
+        for model in ("qwen3.8-flash", "qwen4-max"):
+            with self.subTest(model=model):
+                await self.check_tool_round_trip(model)
+
+    async def check_tool_round_trip(self, model):
         import httpx
         from openai import AsyncOpenAI
 
-        from scripts.check_dashscope import KIMI_MODEL
         from scripts.design_once import design
 
         requests = []
@@ -70,7 +99,11 @@ class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
         def reply(request):
             body = json.loads(request.content)
             requests.append(body)
-            self.assertEqual(body["reasoning_effort"], "low")
+            self.assertEqual(body["model"], model)
+            if model in ("qwen3.8-flash", "qwen4-max"):
+                self.assertTrue(body["enable_thinking"])
+            else:
+                self.assertEqual(body["reasoning_effort"], "low")
             self.assertNotIn("parallel_tool_calls", body)
             if len(requests) == 1:
                 deltas = [
@@ -92,7 +125,7 @@ class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([first["tool_call_id"], second["tool_call_id"]], ["attach", "connect"])
                 deltas = [({"content": "done"}, "stop")]
             chunks = [
-                {"id": "probe", "created": 1, "model": KIMI_MODEL, "object": "chat.completion.chunk",
+                {"id": "probe", "created": 1, "model": model, "object": "chat.completion.chunk",
                  "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
                 for delta, reason in deltas
             ]
@@ -105,7 +138,7 @@ class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
         report = {"api_requests": 0, "tool_calls": 0}
         http_client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
         async with AsyncOpenAI(api_key="local-test-key", http_client=http_client) as client:
-            stop_reason = await design(session, client, tools, "state", report, preview, {}, model=KIMI_MODEL)
+            stop_reason = await design(session, client, tools, "state", report, preview, {}, model=model)
 
         self.assertEqual(stop_reason, "stop")
         self.assertEqual(report["summary"], "done")

@@ -5,9 +5,9 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from buildarena.build import Machine
-from buildarena.search import BuildRejected, Parameter, RunFailed, Template
+from buildarena.search import BuildRejected, Parameter, Template
 from buildarena.search.runner import simulate
-from control.tasks.boulder_throw import score_run
+from control.tasks.boulder_throw import score_controlled_run
 
 
 def build(design: dict, folder: Path) -> Path:
@@ -76,12 +76,8 @@ def evaluate(machine: Path, controller: Path, folder: Path, *, native_level: Pat
     if native_level is not None:
         options.extend(["--native-level", str(native_level.resolve())])
     run = simulate(machine, controller, folder, sandbox="BARREN EXPANSE", options=options)
-    result = score_run(machine, run / "telemetry.csv")
-    landing = result.metrics["landing"]
     first_input = json.loads(controller.read_text(encoding="utf-8"))["events"][0]["time"]
-    if landing is not None and landing[0] <= first_input:
-        raise RunFailed("Payload landed before the first control input", metrics=result.metrics)
-    return result
+    return score_controlled_run(machine, run / "telemetry.csv", first_input)
 
 
 TEMPLATE = Template(

@@ -14,8 +14,9 @@ from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI
 BASE_URL = "https://llm-jni1m59eduqz4pxy.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 KIMI_MODEL = "kimi-k3.1-pro"
 KIMI_REASONING_EFFORT = "low"
-QWEN_MODEL = "qwen4-max"
-MODEL = KIMI_MODEL
+QWEN_MODEL = "qwen3.8-flash"
+QWEN_MODELS = {QWEN_MODEL, "qwen4-max"}
+MODEL = QWEN_MODEL
 TOOL_MODEL = "deepseek-v4.1-flash-1017"
 KEY_ENV = "DASHSCOPE_API_KEY"
 
@@ -32,11 +33,11 @@ class Completion:
 
 
 def uses_stream(model: str) -> bool:
-    return model in (KIMI_MODEL, QWEN_MODEL)
+    return model == KIMI_MODEL or model in QWEN_MODELS
 
 
 def thinking_override(model: str) -> bool | None:
-    return None if model == KIMI_MODEL else model == QWEN_MODEL
+    return None if model == KIMI_MODEL else model in QWEN_MODELS
 
 
 async def request_text(client, *, model: str, messages: list[dict], max_tokens: int) -> Completion:
@@ -67,6 +68,8 @@ async def request_completion(
     calls = {}
     response_model = model
     finish_reason = None
+    display_stream = model in QWEN_MODELS
+    display_phase = None
     async with reply:
         async for chunk in reply:
             if chunk.model:
@@ -75,9 +78,20 @@ async def request_completion(
                 continue
             choice = chunk.choices[0]
             delta = choice.delta
+            part = getattr(delta, "reasoning_content", None)
+            if display_stream and part and display_phase != "answer":
+                if display_phase is None:
+                    print("\n====================思考过程====================", flush=True)
+                    display_phase = "thinking"
+                print(part, end="", flush=True)
             if delta.content:
                 content.append(delta.content)
-            if tools and (part := getattr(delta, "reasoning_content", None)) is not None:
+                if display_stream:
+                    if display_phase != "answer":
+                        print("\n====================完整回复====================", flush=True)
+                        display_phase = "answer"
+                    print(delta.content, end="", flush=True)
+            if tools and part:
                 reasoning.append(part)
             for call in delta.tool_calls or []:
                 entry = calls.setdefault(call.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
@@ -88,6 +102,8 @@ async def request_completion(
                     entry["function"]["arguments"] += call.function.arguments or ""
             if choice.finish_reason is not None:
                 finish_reason = choice.finish_reason
+    if display_phase:
+        print(flush=True)
     message = {"role": "assistant", "content": "".join(content) or None}
     if calls:
         message["tool_calls"] = [calls[index] for index in sorted(calls)]

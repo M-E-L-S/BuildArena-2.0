@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from buildarena.search import RunFailed, Template, Parameter, run_batch
-from control.tasks.boulder_throw import score_run, score_trajectory
+from control.tasks.boulder_throw import score_controlled_run, score_run, score_trajectory
 from control.controller_sdk.protocol import FLAT_LEVEL_RECEIPT_FILE, FLAT_LEVEL_SCHEMA
 
 
@@ -57,6 +57,16 @@ class BoulderScoreTests(unittest.TestCase):
         result = self.score([0.5, 0.5, 0.5], missing_part=True)
         self.assertEqual(result.score, 0)
         self.assertEqual(result.metrics["damage"]["status"], "possible_damage")
+
+    def test_shared_template_rule_uses_first_control_time_and_preserves_zero(self):
+        baseline = self.score([0.5, 2, 1.5, -0.5])
+        with patch("control.tasks.boulder_throw.get_collider_dump_path", return_value=self.dump):
+            self.assertEqual(score_controlled_run(self.machine, self.csv, None), baseline)
+            with self.assertRaises(RunFailed) as caught:
+                score_controlled_run(self.machine, self.csv, baseline.metrics["landing"][0])
+            self.assertEqual(caught.exception.metrics, baseline.metrics)
+            self.score([0.5, 0.5, 0.5])
+            self.assertEqual(score_controlled_run(self.machine, self.csv, 0.1).score, 0)
 
     def test_unfinished_flight_preserves_search_feedback(self):
         tpl = Template("feedback", {"design.i":Parameter((0,), 0, "index")},
