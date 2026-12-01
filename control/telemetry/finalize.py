@@ -115,6 +115,7 @@ def finalize_run(
     source_sha256: str = "",
     recorder_enabled: bool = True,
     allow_incomplete: bool = False,
+    block_labels: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     run_dir.mkdir(parents=True, exist_ok=True)
     omitted: list[str] = []
@@ -132,7 +133,7 @@ def finalize_run(
             source_sha256=source_sha256,
         )
         session = load_session(manifest_path, allow_incomplete=allow_incomplete)
-        write_merged_csvs(session, trajectory_csv=telemetry_csv, key_events_csv=key_csv)
+        write_merged_csvs(session, trajectory_csv=telemetry_csv, key_events_csv=key_csv, block_labels=block_labels)
         (run_dir / "telemetry_manifest.json").write_text(
             json.dumps(session.manifest, indent=2), encoding="utf-8"
         )

@@ -1,0 +1,53 @@
+{
+  "schema": "buildarena.catapult_search.v1",
+  "machine": "../../datacache/catapult/catapult.bsg",
+  "projectile_guid": "REPLACE-WITH-BOULDER-GUID",
+  "holder_guid": "REPLACE-WITH-BOMB-HOLDER-GUID",
+  "base_guids": ["REPLACE-WITH-STARTING-BLOCK-GUID"],
+  "duration": 10.0,
+  "sandbox": "BARREN EXPANSE",
+  "parameters": [
+    {"name": "ballast_mass", "min": 0.2, "max": 3.0},
+    {"name": "release_time", "min": 0.2, "max": 4.0}
+  ],
+  "plan": {
+    "sliders": [
+      {
+        "block": "REPLACE-WITH-BALLAST-GUID",
+        "name": "mass",
+        "value": {"parameter": "ballast_mass"}
+      }
+    ],
+    "events": [
+      {
+        "time": 0.0,
+        "block": "REPLACE-WITH-SPRING-GUID",
+        "channel": "ContractKey",
+        "value": 1.0
+      },
+      {
+        "time": {"parameter": "release_time"},
+        "block": "REPLACE-WITH-SPRING-GUID",
+        "channel": "ContractKey",
+        "value": 0.0
+      }
+    ]
+  },
+  "scoring": {
+    "forward_direction": [1.0, 0.0],
+    "ground_height": 0.0,
+    "projectile_radius": 0.5,
+    "minimum_clearance": 0.5,
+    "lateral_penalty": 0.5,
+    "base_penalty": 2.0,
+    "not_landed_penalty": 10.0,
+    "failure_score": -100.0
+  },
+  "simulation": {
+    "batch_size": 4,
+    "batch_spacing": 100,
+    "batch_max_wait": 5,
+    "telemetry_hz": 25,
+    "recorder_hz": 25
+  }
+}

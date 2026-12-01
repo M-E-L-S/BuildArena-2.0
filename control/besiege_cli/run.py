@@ -78,6 +78,7 @@ from .timeline import (
     shift_timeline_events,
     write_timeline_json,
 )
+from buildarena.telemetry_tracks import extract_tracks, validate_spec
 
 DEFAULT_RUN_HOLD_SECONDS = 3.0
 
@@ -980,7 +981,11 @@ def _cmd_run(args: argparse.Namespace, besiege_data: Path, flat_session: FlatLev
                 machine_sha256=str(input_manifest["machine_sha256"]),
                 source_sha256=str(input_manifest["source_sha256"]),
                 recorder_enabled=recorder_enabled,
+                block_labels={b.guid.lower(): (b.name, b.block_id) for b in prepared_blocks},
             )
+            if getattr(args, "track_spec", None) and recorder_enabled:
+                summary["telemetry_tracks"] = extract_tracks(run_dir / "telemetry.csv", args.track_spec, prepared_bsg)
+                atomic_write_json(run_dir / "summary.json", summary)
         except (RecorderBindingError, Exception) as exc:  # noqa: BLE001
             message = f"recorder/finalize failed: {exc}"
             status.append_critical_error(message)
@@ -1021,6 +1026,10 @@ def _cmd_run(args: argparse.Namespace, besiege_data: Path, flat_session: FlatLev
 
 
 def _dispatch_run(args: argparse.Namespace) -> int:
+    if args.track_spec:
+        if args.no_recorder:
+            raise ValueError("--track-spec needs the telemetry recorder.")
+        args.track_spec = validate_spec(json.loads(Path(args.track_spec).read_text(encoding="utf-8-sig")))
     if args.batch_size == 1:
         from .batch_queue import standalone_game_lock
 
@@ -1038,6 +1047,8 @@ def add_run_parser(subparsers: argparse._SubParsersAction, common_args) -> None:
         "load the machine, and execute a .py (live) or .json (timeline) controller.",
     )
     common_args(parser)
+    parser.add_argument("--track-spec", default=os.environ.get("BUILDARENA_TRACK_SPEC"),
+                        help="JSON file mapping block names or GUIDs to quantities to extract after this run.")
     parser.add_argument("--bsg", required=True, help="Path to the source .bsg machine file (never modified).")
     parser.add_argument("--edit-before-start", action="store_true",
                         help="Load in build mode, wait for a fresh Save As and terminal 'yes', then prepare and run the saved camera BSG.")

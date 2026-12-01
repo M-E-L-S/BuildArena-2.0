@@ -21,6 +21,7 @@ from controller_sdk.protocol import (
 )
 
 from .batch_env import member_environment
+from buildarena.telemetry_tracks import extract_tracks
 from .batch_machine import BatchPlacement, assemble_batch
 from .batch_queue import BatchRequest, coordinate_run, game_queue_dir
 from .control_bindings import build_control_bindings
@@ -74,7 +75,7 @@ def dispatch_run(args: argparse.Namespace) -> int:
         print("This request uses exclusive run settings and will run individually on the queue.", flush=True)
     ignored = {
         "func", "bsg", "controller", "run_dir", "experiment", "batch_env", "batch_fingerprints",
-        "track_blocks", "track_guids",
+        "track_blocks", "track_guids", "track_spec",
     }
     group = json.dumps(
         {key: value for key, value in vars(args).items() if key not in ignored},
@@ -190,6 +191,7 @@ def execute_batch(
         return outcomes
 
     args = argparse.Namespace(**vars(first))
+    args.track_spec = None  # Each member extracts from its own GUIDs and coordinates after splitting.
     args.bsg = str(composite_bsg)
     args.run_dir = str(batch_dir / "simulation")
     args.batch_size = 1
@@ -387,7 +389,16 @@ def _publish_results(members, prepared, placements, shared: Path, live_results: 
         _split_telemetry(shared / "telemetry.csv", members, placements, cutoffs)
     for member in members:
         summary, failure = summaries[member.request_id]
-        atomic_write_json(Path(member.args.run_dir) / "summary.json", summary)
+        directory = Path(member.args.run_dir)
+        if not failure and getattr(member.args, "track_spec", None):
+            try:
+                summary["telemetry_tracks"] = extract_tracks(
+                    directory / "telemetry.csv", member.args.track_spec, Path(summary["prepared_bsg"]))
+            except (ValueError, OSError, ET.ParseError) as exc:
+                failure = f"Telemetry extraction failed: {exc}"
+                summary.update(result="failed", error=failure)
+                outcomes[member.request_id] = 1
+        atomic_write_json(directory / "summary.json", summary)
         _set_member_status(member, "failed" if failure else "completed", error=failure)
     return outcomes
 

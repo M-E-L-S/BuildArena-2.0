@@ -1,0 +1,6 @@
+{
+  "Starting Block": ["position", "direction"],
+  "Boulder": ["position"],
+  "Wheel": ["angular_velocity"],
+  "Spinning Block": ["angular_velocity"]
+}

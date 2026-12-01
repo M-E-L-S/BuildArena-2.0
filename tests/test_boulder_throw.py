@@ -46,6 +46,9 @@ class BoulderScoreTests(unittest.TestCase):
         result = self.score([0.5, 2, 1.5, -0.5, 3, 0.5, 0.5], damaged=True)
         self.assertAlmostEqual(result.score, 12.5)
         self.assertEqual(result.metrics["landing_bracket_s"], [0.2, 0.3])
+        landing = next(e for e in result.metrics["events"] if e["event"] == "first_landing")
+        self.assertEqual(landing["sample_bracket"], [2, 3])
+        self.assertAlmostEqual(landing["time_s"], 0.25)
         self.assertEqual(result.metrics["apex"], [0.1, 4, 2, 4])
         self.assertEqual(result.metrics["damage"]["status"], "part_damage_observed")
         self.assertEqual(result.metrics["damage"]["evidence"][0]["guid"], "frame")
@@ -90,6 +93,7 @@ class BoulderScoreTests(unittest.TestCase):
         with self.assertRaises(RunFailed) as caught:
             self.score([2, 0.55, 0.8, 0.5])
         self.assertEqual(caught.exception.metrics["outcome"], "possible_missed_contact")
+        self.assertNotIn("first_landing", [e["event"] for e in caught.exception.metrics["events"]])
 
     def test_run_receipt_sets_the_plane_and_rejects_trajectories_outside_it(self):
         with self.assertRaises(RunFailed):

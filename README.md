@@ -298,6 +298,30 @@ Supply either an exact `sample_sequence` or an in-range simulation time in secon
 uv run python -m buildarena.rendering.trajectory experiment/trial-00001/simulation/telemetry.csv --sample-sequence 37 --output .local/frame-37.png
 ```
 
+## Offline physics assessments
+
+The MCP query tools `assess_stability`, `assess_collisions`, and `assess_structure` accept the active build, a valid-action history, or a BSG. The CLI returns the same JSON. It needs the configured registry and collider dump. All positions use Unity XYZ with Y up.
+
+```powershell
+python -m buildarena.offline_physics stability my-machine.bsg
+python -m buildarena.offline_physics collision my-machine.bsg --timeline controls.json --duration-s 1.5 --ground-y 0
+python -m buildarena.offline_physics structure my-machine.bsg --timeline controls.json --duration-s 1.5
+```
+
+- **Stability.** The default plane touches the lowest solid in the saved orientation. Pass `ground_y` to check a particular floor. A positive margin is the shortest distance from the projected center of mass to a support edge. A negative margin gives the distance outside the support polygon. Point and line supports are reported separately. Disconnected components get individual results. Mass uses registry weights and saved ballast settings. Centers and inertias assume uniform density over the supported solid colliders. Compound overlaps contribute once per collider.
+- **Collision.** Returns initial solid intersections and ground clearances, then the first sampled obstruction interval. The BSG default floor is Y=0. Active builds and histories default to the lowest solid. The narrow phase uses individual prefab primitives, including enclosed solids. Sphere and capsule queries with nonuniform block scale use tessellated geometry. Missing solid meshes appear in `limitations`. The sweep checks increments up to 2 degrees during each 0.01 s integration step. Very thin obstructions can fall between samples. Normal initial mount overlap is recorded and the moving check detects new or deeper intrusion.
+- **Structure.** Joint triggers are tested against nearby addpoints, including connector ends. An active build or history also supplies authored mounts. Edges describe candidate joints. For a bridge, removing that edge detaches the indices in `detached_slice_order[start:end]`. A loop can retain connectivity after one cut and has indeterminate load sharing. `resting_load` uses gravity and the horizontal support contacts when equilibrium and the cut permit a unique wrench. Peak moving loads assume a fixed starting block, rigid branches and no ground reactions. Force and torque ratios use the extracted 1.91 prefab limits. Impacts, health-dependent thresholds and progressive failures need additional evidence.
+
+Motion inputs use `buildarena.control_timeline.v2` events with `time`, `block` (zero-based inspect-machine index) or `block_guid`, `channel`, and `value`. Use a matching BSG for GUID timelines. Replayed histories generate fresh GUIDs. Without a timeline or duration the tools evaluate the initial pose. A supplied timeline defaults to its declared duration or 0.1 s after its last event. Set a duration to evaluate an automatic drive.
+
+The dry version-1 Wheel and Spinning Block models integrate the smoothed target, available motor torque, branch inertia and gravity torque with the base held fixed. The output includes signed angle, angular speed, estimated motor torque and moving center of mass. The pivot, axis and moving block indices also describe the rigid transform of every point on that branch. An unsupported command ends the modeled prefix and appears in the report. Passive joints on modeled branches are held in their saved configuration. Coupled drives, free base motion, spring actuation and post-impact response need other models. Restart an existing BuildArena MCP server to load these query tools.
+
+## Extract telemetry by block and quantity
+
+Managed run CSVs include the authored `block_name` and numeric `block_type_id` alongside the instance GUID. Call `extract_telemetry_tracks(trajectory_csv=path, tracks={"Starting Block": ["direction"], "Wheel": ["angular_velocity"]})` to return per-instance previews and the path to the full series. Each row contains the sample sequence, simulation time and selected quantities. Older CSVs use the matching prepared BSG to resolve names.
+
+Pass `--track-spec control/examples/telemetry-tracks.json` to a search or provide its absolute path to `besiege_cli run` to extract the requested series automatically for every recorded candidate. Both the run summary and search feedback include the result. [Field and output reference](docs/README.zh-CN.md#按方块和物理量读取遥测)
+
 ## Render a build-history animation
 
 Render one valid-only history JSON into a continuously orbiting build animation,

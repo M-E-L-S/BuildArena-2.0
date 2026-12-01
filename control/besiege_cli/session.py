@@ -40,7 +40,11 @@ def ensure_game(*, orchestrator: BesiegeOrchestrator, besiege_data: Path, timeou
     deciding whether to quit it.
     """
     mtime = orchestrator.state_mtime()
-    if mtime is not None and time.time() - mtime < 5.0 and find_besiege_pids():
+    # A fresh ToolKit heartbeat is the strongest signal that the game is
+    # alive. Some Windows logon sessions cannot query ``tasklist`` even
+    # though the process is healthy, so do not reject a live heartbeat only
+    # because PID enumeration is unavailable or returns no rows.
+    if mtime is not None and time.time() - mtime < 5.0:
         print("Besiege is already running with a live ToolKit heartbeat.", flush=True)
         return GameSession(already_running=True, launched=False)
     before = orchestrator.state_mtime()

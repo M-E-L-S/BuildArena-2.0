@@ -344,14 +344,15 @@ def write_merged_csvs(
     *,
     trajectory_csv: str | Path,
     key_events_csv: str | Path | None = None,
+    block_labels: dict[str, tuple[str, str]] | None = None,
 ) -> None:
-    """Write the merged session back out as single flat CSV files with the
-    same raw columns the recorder produced - no derived fields are added."""
+    """Write merged CSVs, optionally appending the prepared machine's block labels."""
     trajectory_path = Path(trajectory_csv)
     trajectory_path.parent.mkdir(parents=True, exist_ok=True)
     with trajectory_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(session.trajectory_header)
+        labels = ["block_name", "block_type_id"] if block_labels is not None else []
+        writer.writerow([*session.trajectory_header, *labels])
         extra_names = session.trajectory_header[3:]
         for row in session.trajectory:
             values = [row.sample_sequence, repr(row.simulation_time), row.block_guid]
@@ -361,6 +362,8 @@ def write_merged_csvs(
                     values.append(repr(float(raw)))
                 else:
                     values.append(raw)
+            if block_labels is not None:
+                values.extend(block_labels.get(row.block_guid.lower(), ("", "")))
             writer.writerow(values)
     if key_events_csv is not None:
         key_path = Path(key_events_csv)

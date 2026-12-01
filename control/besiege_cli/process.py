@@ -163,8 +163,37 @@ def _find_pids_windows() -> list[int]:
         ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if result.returncode != 0:
+        # ``tasklist`` can fail on otherwise healthy Windows installations
+        # when the current logon session cannot query the process service.
+        # Get-Process uses the local process APIs and is a reliable fallback.
+        process_name = Path(name).stem.replace("'", "''")
+        fallback = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                (
+                    f"Get-Process -Name '{process_name}' "
+                    "-ErrorAction SilentlyContinue | "
+                    "Select-Object -ExpandProperty Id"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if fallback.returncode not in (0, 1):
+            detail = fallback.stderr.strip() or result.stderr.strip() or "no stderr"
+            raise RuntimeError(f"Windows process lookup failed: {detail}")
+        return sorted(
+            int(line.strip())
+            for line in fallback.stdout.splitlines()
+            if line.strip().isdigit()
+        )
     pids: list[int] = []
     for line in result.stdout.splitlines():
         line = line.strip()

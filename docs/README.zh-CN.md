@@ -391,6 +391,39 @@ render_trajectory_frame(trajectory_csv="experiment/trial-00001/simulation/teleme
 uv run python -m buildarena.rendering.trajectory experiment/trial-00001/simulation/telemetry.csv --sample-sequence 37 --output .local/frame-37.png
 ```
 
+## 按方块和物理量读取遥测
+
+在新版运行目录的 `telemetry.csv` 中，`block_guid` 标识实例，`block_name` 是建造工具使用的标准方块名，`block_type_id` 是游戏方块类型编号。同型方块共享名称、各有 GUID。已有 CSV 也可以解析：将对应的 `*_prepared.bsg` 放在 CSV 旁，或传 `machine_bsg` 指定路径。
+
+MCP 工具 `extract_telemetry_tracks` 接受一份“跟踪对象 → 物理量列表”。对象可以是标准名称，也可以是具体 GUID。批量试验传候选自己的 `metrics.trajectory_file`。下例用起始方块代表整机。
+
+```python
+extract_telemetry_tracks(
+    trajectory_csv=metrics["trajectory_file"],
+    tracks={"Starting Block": ["position", "direction"],
+            "Boulder": ["position"],
+            "Wheel": ["angular_velocity"],
+            "Spinning Block": ["angular_velocity"]},
+)
+```
+
+| 物理量 | 含义 |
+| --- | --- |
+| `position`、`velocity` | 方块原点的 XYZ 坐标、记录的线速度。批量拆分后，坐标已减去该机器的工位偏移。石头坐标覆盖整段记录，计分时使用的碰撞球心见评分器。 |
+| `direction`、`rotation` | 方块本地 +Z 轴在世界坐标中的单位方向、原始四元数 `[x,y,z,w]`。 |
+| `angular_velocity` | 该方块的遥测角速度向量 `[avx,avy,avz]`。判断是否发出了驱动指令需要另看控制记录。 |
+| 数值列名 | 例如 `health`、`vx`。缺少有效值返回 `null`。 |
+
+工具按实例返回首末样本、采样数、各物理量有效数、可用名称和未匹配目标。完整结果写到候选目录中的 `telemetry.tracks-*.json`，路径在 `tracks_file`。每个实例的 `samples` 行依次包含帧号、仿真秒数和 `quantities` 中各项的值。缺帧保留原始帧号；当某实例在 BSG 中存在但没有上报时，样本数为零。
+
+要让每次仿真自动提取，给 `besiege_cli run` 或 `buildarena.search` 追加 `--track-spec <JSON 文件路径>`。JSON 内容与上例的 `tracks` 相同，可直接使用[示例配置](../control/examples/telemetry-tracks.json)。一次搜索传一次配置即可；分多次命令续跑时继续传同一参数，或设置环境变量 `BUILDARENA_TRACK_SPEC`。每个运行目录的 `summary.json` 和搜索试验的 `metrics.telemetry_tracks` 均含提取摘要。批量成员可使用不同配置。
+
+也可以离线读取已经录好的数据：
+
+```powershell
+uv run python -m buildarena.telemetry_tracks experiment/trial-00001/simulation/telemetry.csv --track-spec control/examples/telemetry-tracks.json
+```
+
 ## 渲染建造历史动画
 
 以有效操作历史 JSON 为唯一必需输入，自动生成连续环绕的搭建动画、去除背景鬼影帧、同步步骤字幕，并验证 MP4：

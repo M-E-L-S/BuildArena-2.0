@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 import sys
 from collections.abc import Callable
+from typing import Any
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -16,9 +17,11 @@ from mcp.server.fastmcp.utilities.types import Image
 
 from buildarena.build import Machine
 from buildarena.history_json import prepare_history_json
+from buildarena.offline_physics import assess
 from buildarena.paths import get_saved_machine_dir, resolve_project_path
 from buildarena.rendering.structure import machine_from_history, structure_png
 from buildarena.rendering.trajectory import trajectory_png
+from buildarena.telemetry_tracks import extract_tracks
 
 _state: dict[str, Machine] = {}
 DEFAULT_TOOLS_CONFIG_PATH = Path(__file__).with_name("mcp_tools.toml")
@@ -290,6 +293,53 @@ def render_trajectory_frame(trajectory_csv: str, sample_sequence: int | None = N
     return Image(data=data, format="png")
 
 
+def extract_telemetry_tracks(trajectory_csv: str, tracks: dict[str, list[str]],
+                             machine_bsg: str | None = None) -> dict[str, Any]:
+    """Extract per-instance time series by exact authored block name or GUID.
+
+    Example tracks: {"Starting Block":["direction","position"], "Wheel":["angular_velocity"]}.
+    Quantities: position, direction (world direction of local +Z), rotation (xyzw),
+    velocity, angular_velocity, or a numeric recorder column. Returns first/last samples,
+    counts, available names, unmatched targets and a path to the full series JSON.
+    A legacy CSV needs its matching prepared BSG alongside it or supplied explicitly.
+    """
+    return extract_tracks(resolve_project_path(path=trajectory_csv), tracks,
+                          resolve_project_path(path=machine_bsg) if machine_bsg else None)
+
+
+def _physics_source(machine: str | None):
+    return _get_specimen() if machine is None else resolve_project_path(path=machine)
+
+
+def assess_stability(machine: str | None = None, ground_y: float | None = None) -> dict:
+    """Offline rest-pose center of mass, support polygon and signed tipping margin in Unity XYZ.
+    Supply a BSG, valid build history, or omit machine for the active build.
+    Default plane touches the lowest solid. Set ground_y to check the actual spawn pose.
+    """
+    return assess(_physics_source(machine), "stability", ground_y=ground_y)
+
+
+def assess_collisions(machine: str | None = None, timeline: str | None = None,
+                      duration_s: float | None = None, ground_y: float | None = None,
+                      gravity: float = 32.8) -> dict:
+    """Offline solid pairs, ground clearance and first sampled obstruction for a fixed-base motion.
+    Supply a BSG/history or omit for the active build. Optional v2 command timeline uses zero-based
+    block indices or matching GUIDs. Set duration_s for automatic drives. Supports Wheel/SpinningBlock.
+    BSG ground defaults to y=0, authored ground to the lowest solid.
+    """
+    return assess(_physics_source(machine), "collision", timeline, duration_s, ground_y, gravity)
+
+
+def assess_structure(machine: str | None = None, timeline: str | None = None,
+                     duration_s: float | None = None, ground_y: float | None = None,
+                     gravity: float = 32.8) -> dict:
+    """Offline fixed-root joint-load estimates, prefab threshold ratios and cut components.
+    Same BSG/history, optional v2 timeline, ground and duration inputs as assess_collisions.
+    Redundant paths have unknown load sharing. detached_slice indexes detached_slice_order [start,end).
+    """
+    return assess(_physics_source(machine), "structure", timeline, duration_s, ground_y, gravity)
+
+
 def _register_lifecycle_tools(*, config: dict) -> None:
     for fn in (
         create_machine_lifespan,
@@ -302,7 +352,8 @@ def _register_lifecycle_tools(*, config: dict) -> None:
     ):
         _register_tool(fn=save_machine)
     if _group_enabled(config=config, group_name="query"):
-        for fn in (render_machine_structure, render_trajectory_frame):
+        for fn in (render_machine_structure, render_trajectory_frame, extract_telemetry_tracks,
+                   assess_stability, assess_collisions, assess_structure):
             if _tool_enabled(config=config, tool_name=fn.__name__):
                 _register_tool(fn=fn)
 
