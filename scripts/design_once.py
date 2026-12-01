@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import sys
-from time import perf_counter
+from time import perf_counter, sleep
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
@@ -19,7 +19,7 @@ from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from buildarena.block_authoring import load_block_authoring
 from buildarena.block_identity import load_canonical_blocks
 from buildarena.paths import PROJECT_ROOT, get_besiege_data_path, get_collider_dump_path
-from scripts.check_dashscope import BASE_URL, TOOL_MODEL as MODEL, read_api_key, request_completion, uses_stream
+from scripts.check_dashscope import BASE_URL, QWEN_MODELS, TOOL_MODEL as MODEL, read_api_key, request_completion, uses_stream
 
 
 ALLOWED_BLOCK_IDS = ("0", "1", "2", "5", "7", "9", "15", "16", "22", "30", "35", "36", "41", "63")
@@ -101,33 +101,69 @@ def exported_bsg(run_dir: Path) -> Path:
 
 
 class LivePreview:
-    def __init__(self, run_dir: Path):
+    def __init__(self, run_dir: Path, native_level: Path | None = None):
         self.run_dir = run_dir
+        self.native_level = native_level
         self.installed_name = f"agent_preview_{uuid4().hex}.bsg"
         self.last_history = None
+        self.orchestrator = None
+        self.changed_scene = False
 
-    def load(self, bsg: Path) -> None:
+    def prepare(self) -> None:
         control_root = str(PROJECT_ROOT / "control")
         if control_root not in sys.path:
             sys.path.insert(0, control_root)
         from besiege_cli.orchestrator import BesiegeOrchestrator
+        from besiege_cli.flat_level import load_flat_level
+        from besiege_cli.native_level import NativeLevelSession
         from besiege_cli.paths import mod_data_dir
         from besiege_cli.session import DEFAULT_SANDBOX_LEVEL, ensure_game, ensure_sandbox
 
         besiege_data = get_besiege_data_path()
         orchestrator = BesiegeOrchestrator(mod_data_dir(besiege_data))
-        if self.last_history is None:
-            ensure_game(orchestrator=orchestrator, besiege_data=besiege_data, timeout=120)
-            if orchestrator.read_state().get("simulating"):
-                raise RuntimeError("Stop the active Besiege simulation before starting a build preview.")
-            ensure_sandbox(orchestrator=orchestrator, timeout=90)
-
+        ensure_game(orchestrator=orchestrator, besiege_data=besiege_data, timeout=120)
         state = orchestrator.read_state()
-        if state.get("scene") != DEFAULT_SANDBOX_LEVEL or state.get("simulating") is not False:
-            raise RuntimeError("Build preview requires the BARREN EXPANSE sandbox with simulation stopped.")
+        if state.get("simulating"):
+            raise RuntimeError("Stop the active Besiege simulation before starting a build preview.")
+        if self.native_level is None:
+            self.changed_scene = state.get("scene") != DEFAULT_SANDBOX_LEVEL
+            ensure_sandbox(orchestrator=orchestrator, timeout=90)
+        else:
+            level = load_flat_level(self.native_level, native=True)
+            session = NativeLevelSession(besiege_data, level, timeout=90)
+            session.load(orchestrator, uuid4().hex, self.run_dir / "preview")
+            self.changed_scene = True  # The bridge reloaded the level even when already in NATIVE_SCENE.
+        self.orchestrator = orchestrator
+
+    def load(self, bsg: Path) -> None:
+        if self.orchestrator is None:
+            self.prepare()
+        from besiege_cli.orchestrator import OrchestratorCommandError
+        from besiege_cli.native_level import NATIVE_SCENE
+        from besiege_cli.session import DEFAULT_SANDBOX_LEVEL
+
+        orchestrator = self.orchestrator
+        scene = NATIVE_SCENE if self.native_level is not None else DEFAULT_SANDBOX_LEVEL
         name = orchestrator.install_machine(source_bsg=bsg, name=self.installed_name)
-        sequence = orchestrator.send_command("load_machine", path=name)
-        orchestrator.wait_for_command_result(sequence, timeout=30)
+        # The scene name can change before Unity's build editor accepts the first machine.
+        delays = (0, 1, 2, 4) if self.changed_scene and self.last_history is None else (0,)
+        sequence = None
+        for attempt, delay in enumerate(delays, 1):
+            if delay:
+                print(f"  Retrying first Besiege preview frame ({attempt}/{len(delays)}).", flush=True)
+                sleep(delay)
+            state = orchestrator.read_state()
+            if state.get("scene") != scene or state.get("simulating") is not False:
+                raise RuntimeError(f"Build preview requires scene {scene!r} with simulation stopped.")
+            if delay and state.get("last_command_sequence") != sequence:
+                raise RuntimeError("Another game command arrived before the preview retry.")
+            sequence = orchestrator.send_command("load_machine", path=name)
+            try:
+                orchestrator.wait_for_command_result(sequence, timeout=30)
+                return
+            except OrchestratorCommandError as exc:
+                if attempt == len(delays) or not str(exc).endswith("(load_machine) failed: load_machine_failed="):
+                    raise
 
     async def publish(self, session, report: dict) -> None:
         if "preview_error" in report:
@@ -193,18 +229,31 @@ async def design(session, client, tools, initial_state, report, preview, palette
         {"role": "user", "content": initial_state + "\n" + brief},
     ]
     request_limit = REPAIR_REQUESTS if repair else MAX_REQUESTS
+    retry_truncated = False
     for turn in range(report.get("api_requests", 0) + 1, request_limit + 1):
         report["api_requests"] = turn
         print(f"Waiting for {model} · request {turn}/{request_limit}", flush=True)
         started = perf_counter()
+        budget = 8192 if uses_stream(model) else 2048
+        if retry_truncated:
+            budget *= 2
         completion = await request_completion(
-            client, model=model, messages=messages, tools=tools, max_tokens=8192 if uses_stream(model) else 2048,
+            client, model=model, messages=messages, tools=tools, max_tokens=budget,
         )
         seconds = perf_counter() - started
         report.setdefault("model_request_seconds", []).append(round(seconds, 3))
         report["response_model"] = completion.model
         calls = completion.message.get("tool_calls") or []
+        report["last_response"] = {"request": turn, "finish_reason": completion.finish_reason,
+                                   "max_tokens": budget, "content_chars": len(completion.content),
+                                   "tool_calls": len(calls)}
         print(f"  Model returned in {seconds:.1f}s · {len(calls)} tool calls", flush=True)
+        if completion.finish_reason == "length" and model in QWEN_MODELS and not retry_truncated and turn < request_limit:
+            report.setdefault("truncated_requests", []).append(turn)
+            print("  Output truncated; retrying this turn once with a larger output budget.", flush=True)
+            retry_truncated = True
+            continue
+        retry_truncated = False
         if completion.finish_reason not in ("stop", "tool_calls"):
             raise ValueError(f"Build response ended before a complete turn ({completion.finish_reason}).")
         if not calls:
@@ -237,12 +286,13 @@ async def design(session, client, tools, initial_state, report, preview, palette
 async def run_design(
     client, run_dir: Path, report: dict, *, live_preview: bool = False, brief: str = "",
     source_history: Path | None = None, model: str = MODEL, continuing_build: bool = False,
+    preview_level: Path | None = None,
 ) -> None:
     canonical_blocks = load_canonical_blocks()
     palette = {block_id: canonical_blocks[block_id].name for block_id in ALLOWED_BLOCK_IDS}
     report["build_mode"] = "interactive_mcp"
     report["palette_rejections"] = 0
-    preview = LivePreview(run_dir) if live_preview else None
+    preview = LivePreview(run_dir, preview_level) if live_preview else None
     if preview is not None:
         report["preview_frames"] = 0
     server = StdioServerParameters(
@@ -278,6 +328,8 @@ async def run_design(
                     report["error"] = f"DashScope returned HTTP {exc.status_code} ({type(exc).__name__})."
                 except APIConnectionError as exc:
                     report["error"] = f"Could not reach DashScope ({type(exc).__name__})."
+                except ValueError as exc:
+                    report["error"] = str(exc)
                 finally:
                     await checked_call(session, "close_machine_lifespan")
 

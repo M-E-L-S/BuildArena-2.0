@@ -18,6 +18,7 @@ if str(CONTROL_ROOT) not in sys.path:
 from besiege_cli.batch_queue import BatchRequest, standalone_game_lock
 from besiege_cli.batch_run import execute_batch, prepare_batch_args
 from besiege_cli.cli import build_parser
+from besiege_cli.native_level import NATIVE_SCENE
 from besiege_cli.session import DEFAULT_SANDBOX_LEVEL
 from controller_sdk.protocol import atomic_write_json
 
@@ -47,7 +48,8 @@ def load_manifest(path: Path) -> list[tuple[Path, Path]]:
 
 def run_machine_batch(
     inputs: list[tuple[Path, Path]], run_dir: Path, *, sandbox: str, spacing: float, holds: float | None = None,
-    controller_prestart: bool = False, reload_sandbox: bool = False,
+    controller_prestart: bool = False, reload_sandbox: bool = False, recorder_hz: int | None = None,
+    native_level: Path | None = None, post_completion_hold: float | None = None,
 ) -> dict:
     game = get_besiege_data_path()
     cli = build_parser()
@@ -57,9 +59,13 @@ def run_machine_batch(
             "run", "--bsg", str(bsg), "--controller", str(controller), "--besiege-data", str(game),
             "--sandbox", sandbox, "--batch-size", str(len(inputs)), "--batch-spacing", str(spacing),
             "--run-dir", str(run_dir / f"machine_{slot:02d}"),
+            *(["--recorder-hz", str(recorder_hz)] if recorder_hz is not None else []),
+            *(["--native-level", str(native_level.resolve(strict=True))] if native_level is not None else []),
         ])
         if holds is not None:
             member.pre_controller_hold = member.post_completion_hold = holds
+        if post_completion_hold is not None:
+            member.post_completion_hold = post_completion_hold
         if controller_prestart:
             member.controller_prestart = True
         if reload_sandbox:
@@ -91,9 +97,11 @@ def run_machine_batch(
     ]
     passed = sum(result["exit_code"] == 0 for result in results)
     summary = {
-        "sandbox": sandbox, "spacing": spacing, "shared_run_dir": shared_dir,
+        "sandbox": NATIVE_SCENE if native_level else sandbox, "spacing": spacing, "shared_run_dir": shared_dir,
         "passed": passed, "machines": results,
     }
+    if native_level is not None:
+        summary["native_level"] = str(native_level.resolve())
     atomic_write_json(run_dir / "batch_summary.json", summary)
     print(f"Batch completed: {passed}/{len(requests)} machine runs succeeded. Outputs: {run_dir}", flush=True)
     return summary

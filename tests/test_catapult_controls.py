@@ -42,6 +42,29 @@ class CatapultControlTests(unittest.TestCase):
         write_controller(self.controller, {"events": []}, [], 8)
         self.assertIn("run([], 8.0)", self.controller.read_text())
 
+    def test_slider_only_and_keyed_controller_send_chosen_speed_once(self):
+        targets = {"17": {"guid": "wheel", "type": "Wheel"}}
+        for keyed in (False, True):
+            events = [{"time": 1, "block": 1, "channel": "ContractKey", "value": 1}] if keyed else []
+            write_controller(self.controller, {"speeds": {"17": 1.5}, "events": events},
+                             self.channels if keyed else [], 8, targets)
+            client = Mock(run_id="test", sliders=[SimpleNamespace(block_guid="wheel", name="speed", clip=float)])
+            client.block_table_path.is_file.return_value = True
+            client.wait_until_running.return_value = SimpleNamespace(simulation_time=0.02)
+            client.next_sample.side_effect = [SimpleNamespace(simulation_time=t) for t in (1, 8)]
+            client.send_sliders.return_value = 1
+            ready = self.controller.with_name("ready.json")
+            with patch.dict("os.environ", {"BUILDARENA_CONTROLLER_READY": str(ready)}), patch(
+                "controller_sdk.ControllerClient.from_environment", return_value=client
+            ):
+                import runpy
+                runpy.run_path(str(self.controller), run_name="__main__")
+            client.send_sliders.assert_called_once_with([("wheel", "speed", 1.5)])
+            self.assertEqual(client.send_channels.call_count, int(keyed))
+            receipt = json.loads(ready.with_name("speed_commands.json").read_text())
+            self.assertEqual(receipt["sample_time_at_send"], 1 if keyed else 0.02)
+            client.close.assert_called_once()
+
     def test_controller_reports_ready_before_waiting_for_simulation(self):
         ready = self.controller.with_name("controller_ready.json")
         client = Mock(run_id="trial")

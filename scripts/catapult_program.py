@@ -1,10 +1,12 @@
 """Execute model-generated Besiege build programs using the local BuildArena builder."""
 
+import asyncio
 from functools import lru_cache
 from itertools import product
 import json
 from math import isfinite
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 from buildarena.block_authoring import load_block_authoring
@@ -42,7 +44,7 @@ PROGRAM_PROMPT = """你负责 Besiege 游戏内 BuildArena 的机器搭建。输
 模型返回完整游戏建造代码，本地逐条执行。按依赖顺序写操作，不需要调用工具或生成 Python。
 只使用提供的 blocks 中的精确名称。Spring（ID 9）是连接件，不能使用 Springs。
 游戏坐标为 x,y,z，y 向上。需要限制安装方向时，给 attach_block_to 添加 direction，取 +x、-x、+y、-y、+z、-z 或 horizontal。
-Starting Block 可引用为 "root"。首建请给每条新增操作加顶层 id（如 "main_beam"），后续用该名称引用方块。
+Starting Block 可引用为 "root"。只有创建新方块的 attach_block_to、connect_blocks 使用顶层 id，供后续操作引用。编辑已有方块时用 params.block_id。
 名称只用字母、数字和下划线，必须先定义再引用。也兼容已存在的建造 ID，Starting Block 的建造 ID 是 1。
 Brace 和 Spring 没有连接面，不能作为后续连接端点或容器的挂点。
 请省略 face、face_a 和 face_b。程序会从当前已建成的方块上选面并检查碰撞。
@@ -54,6 +56,9 @@ Brace 和 Spring 没有连接面，不能作为后续连接端点或容器的挂
 - twist_block: block_id, angle（度）
 - shift_block: block_id, shift_real（三个数，每项在 -0.5 到 0.5）
 - flip_spin: block_id
+- set_mapper_speed: block_id, value。设置已安装的 Wheel（类型 2）或 Spinning Block（类型 22）的游戏速度倍率。
+  block_id 引用具体方块的名称或建造 ID。value 填单精度浮点范围内的有限非负数，实际生效范围由游戏滑块决定。改变旋转方向用 flip_spin。
+  例如，若之前把一个 Wheel 命名为 wheel，则可在 operations 中加入 {"op":"set_mapper_speed","params":{"block_id":"wheel","value":1.5}}。
 底盘应稳定支撑机器。核对容器的建造连接是否随动力部件运动，
 以及容器是否相对 Starting Block 在竖直平面内转动。水平转向不算。由你决定构型和游戏控制思路。
 """
@@ -163,9 +168,14 @@ def resolve_operation(item: dict, aliases: dict[str, str], index: int) -> tuple[
         raise ValueError(f"Operation {index}: expected op, params and an optional id for a new block.")
     name = item["op"]
     alias = item.get("id")
-    if "id" in item and (not isinstance(alias, str) or not alias.isascii() or not alias.isidentifier()
-                         or len(alias) > 32 or alias in aliases or name not in ("attach_block_to", "connect_blocks")):
-        raise ValueError(f"Operation {index}: id must be a new name of at most 32 characters for an added block.")
+    if "id" in item:
+        if not isinstance(alias, str) or not alias.isascii() or not alias.isidentifier() or len(alias) > 32:
+            raise ValueError(f"Operation {index}: id must be a name of at most 32 characters.")
+        if name not in ("attach_block_to", "connect_blocks"):
+            # An edit may carry a step label. It creates no block to bind that label to.
+            alias = None
+        elif alias in aliases:
+            raise ValueError(f"Operation {index}: block name {alias!r} is already defined.")
     params = item["params"].copy()
     for key in ("block_id", "base_block", "block_a", "block_b"):
         reference = params.get(key)
@@ -263,7 +273,7 @@ def install_payload(machine: Machine, holder: dict, index: int, catalog: dict) -
 
 
 async def run_program(client, directory: Path, report: dict, *, model: str, brief: str,
-                      live_preview: bool = False, source_history: Path | None = None) -> None:
+                      live_preview: bool = False, source_history: Path | None = None, preview_level: Path | None = None) -> None:
     repair = source_history is not None
     attempts = 1 if repair else 2
     scope = "只返回一条结构操作，接在参考机器的既有历史之后。" if repair else (
@@ -277,10 +287,15 @@ async def run_program(client, directory: Path, report: dict, *, model: str, brie
     if repair:
         history = json.loads(source_history.read_text(encoding="utf-8"))
         context["next_build_id"] = 2 + sum(item["op"] in {"attach_block_to", "connect_blocks"} for item in history)
-    preview = LivePreview(directory) if live_preview else None
+    preview = LivePreview(directory, preview_level) if live_preview else None
     report.update(build_mode="program", operations_executed=0)
     if preview is not None:
         report["preview_frames"] = 0
+        try:
+            await asyncio.to_thread(preview.prepare)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # The first frame can still initialize the preview if startup was transient.
+            print(f"Besiege preview setup deferred until the first frame: {exc}", flush=True)
     prefix = None
     for attempt in range(1, attempts + 1):
         report["api_requests"] = attempt
@@ -290,11 +305,14 @@ async def run_program(client, directory: Path, report: dict, *, model: str, brie
                 "此次是纠错。需要接续时返回整数 keep_prefix，表示保留 successful_framework_prefix 的前几条。"
                 "这时 operations 只写接续部分。不填 keep_prefix 或填 0 表示从 Starting Block 重新开始，须提供完整框架操作。"
             )
+        print(f"Waiting for {model} · build program {attempt}/{attempts}", flush=True)
+        started = perf_counter()
         reply = await request_text(
             client, model=model, messages=[{"role": "system", "content": instructions},
                                    {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
             max_tokens=12288 if uses_stream(model) else 4096,
         )
+        report.setdefault("model_request_seconds", []).append(round(perf_counter() - started, 3))
         report["response_model"] = reply.model
         content = reply.content
         diagnostic = {"response": content, "finish_reason": reply.finish_reason}
@@ -365,6 +383,7 @@ async def run_program(client, directory: Path, report: dict, *, model: str, brie
             atomic_write_json(diagnostic_path, diagnostic)
             if attempt == attempts:
                 raise ValueError(f"Build program rejected after {attempt} request(s): {issue}") from exc
+            print(f"Program attempt {attempt} failed after {len(completed)} completed framework operations: {issue}", flush=True)
             prefix = completed
             context.update(previous_program=content, previous_validation_error=issue,
                            failed_operation=failed_operation, successful_framework_prefix=prefix,
