@@ -14,6 +14,7 @@ import numpy as np
 import quaternion
 
 from buildarena.paths import get_collider_dump_path
+from scripts.catapult_frames import ELEVATED_FRAME_HEIGHT
 from scripts.run_machine_batch import CONTROL_ROOT
 from besiege_cli.inspect_machine import align_blocks, rebuild_machine
 from besiege_cli.machine import infer_channels, parse_bsg
@@ -29,7 +30,7 @@ BOULDER_ID = "36"
 HOLDER_CAGE_FACE = "f2"
 MIN_HOLDER_TILT_DEG = 5.0
 FRAME_IDS = {"0", "1", "15", "41", "63"}
-ELEVATED_FRAME_HEIGHT = 3.0
+
 
 
 def measure_frame(blocks, neighbors) -> dict:

@@ -55,6 +55,8 @@ def export_handoff(summary_path):
                         "evaluation": {k: summary.get(k) for k in
                                        ("scorer", "native_level_sha256", "recorder_hz", "duration", "post_completion_hold")},
                         "candidates": []}
+            if "distance_target" in summary:
+                manifest["evaluation"]["distance_target"] = summary["distance_target"]
             for row in summary["selected"]:
                 cid = row["id"]
                 machine = Path(row["bsg"])

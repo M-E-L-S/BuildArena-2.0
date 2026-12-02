@@ -1,5 +1,28 @@
 # 大搜索与小搜索
 
+## 从 Starting Block 启动 DeepSeek 投石机联动实验
+
+在仓库根目录运行。先配置好 Besiege、BuildArenaToolKit 和原生关卡桥接。模型使用团队 DashScope 端点，读取 `DASHSCOPE_API_KEY`。单进程交互终端也支持运行时隐藏输入。
+
+~~~powershell
+$run = "datacache/catapult_workflow/$(Get-Date -Format yyyyMMdd_HHmmss_fff)"
+.\.venv\Scripts\python.exe -m buildarena.search.workflow control/tasks/catapult_workflow.json --out $run --adapter scripts.workflow_roles:answer --workers 1
+~~~
+
+任务默认使用 `deepseek-v4.1-flash-1017`，3 轮、每轮 10 个候选。首轮 Builder 在独立的 MCP 会话中从 Starting Block 搭建，Fixer 载入候选的已保存历史继续操作。每批操作结果会返回给模型。需要在 Besiege 窗口看到搭建过程时，追加 `--live-preview`。单 worker 展示所有候选，多 worker 展示每轮第一个名额。预览占用游戏窗口期间其他真实仿真会排队。
+
+每个名额默认可修正一次。预算用尽后，未通过建造检查的名额记为 `build_rejected`。已验收机器的 `legal_machine.json` 保存文件路径和 SHA-256。基线有分后，Improver 选择有序参数，CMA-ES 默认 1 代、每代 4 个提案。Improver 可以请求读取试次遥测和重建画面，再提交报告供下一轮 Planner 使用。初测因未观测到落地等轨迹原因无分且仍有修正预算时，Fixer 会收到原因与遥测摘要。新实验读取仓库任务配置。续跑旧实验时使用该实验保存的 `task.json` 作为任务文件，并传入原来的 `--out` 目录。
+
+初测和优化均使用原生 `BuildArenaSuperflat.blv`、50 Hz 遥测、控制结束后 10 个仿真秒及 `control.tasks.boulder_throw.score_controlled_run`。每个候选取最终机器版本的已测成绩作为该版本初测；初测达到 20 的全部进入两次独立单机复测。若全部低于 20，会复测有分的第一名。若全部无分，报告保留空名单。查看实验根目录的 `verification.json`，其中 `initial_pass` 与 `both_single_retests_pass` 分别列出初测和两次复测达标的候选。每次复测的分数、轨迹或无分原因在 `retests/<候选>/<序号>/`。
+
+投石机新实验的探索名额按高架、多支座、高架＋多支座、H 形双侧框架、自由探索连续轮换。轮次之间接着计数，父代变体和同一名额的修正不占用下一个框架。每轮 `plan.json` 的 `frame_target` 记录程序指派的框架，是否实际建成该形状需核对机器几何。
+
+启用 `template_packaging: bind_saved_history` 时，模型从已保存的 MCP 历史中选择设计参数，程序读取原值作为默认值。模板或控制时间线校验失败后，程序在同一修订的 `packaging/` 目录保存原回复和错误。每次进入打包时先复用已保存回复，最多发起 3 次新模型请求。打包仍失败时按建造退回处理。
+
+模板回复有三个顶层字段：`bindings`、`space` 和 `events`。每个参数以完整名称作为 `space` 的键，分别声明取值、顺序和说明。程序将 `events` 包装成 v2 时间线；被动机器使用 `events: []`。
+
+## 离线轮组示例
+
 从仓库根目录运行。轮组示例使用本机已经配置的方块注册表、碰撞体和游戏资源，评分读取导出的两轮间距和控制时间，无需启动 Besiege。两种构造方式分别使用 Python Template 和 Builder 可生成的 JSON 建造历史。
 
 ~~~powershell

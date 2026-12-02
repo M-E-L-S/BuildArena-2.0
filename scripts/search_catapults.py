@@ -29,6 +29,7 @@ from scripts.review_round_recordings import FRAME_CHECKS, review_round_recording
 from scripts.catapult_trial import (
     ELEVATED_FRAME_HEIGHT, MAX_EVENTS, MIN_EVENT_TIME, boulder_collider, inspect_trial_machine, score_trial, write_controller,
 )
+from scripts.catapult_frames import ELEVATED_JOINT_HEIGHT, FRAME_BRIEFS, FRAME_CYCLE
 from scripts.check_dashscope import (
     BASE_URL, KIMI_MODEL, KIMI_REASONING_EFFORT, MODEL, read_api_key, request_text, thinking_override, uses_stream,
 )
@@ -41,21 +42,8 @@ BUILD_MODES = ("program", "interactive_mcp")
 DEFAULT_MCP_BUILD_WORKERS = 5
 SUPERFLAT = PROJECT_ROOT / "control/flat_level/BuildArenaSuperflat.blv"
 SUPERFLAT_SCORER = "control.tasks.boulder_throw.score_controlled_run"
+TARGET_DISTANCE = 20.0
 EVALUATED = {"scored", "unscored"}
-FRAME_CYCLE = ("elevated", "multi_base", "elevated_multi_base", "h_frame", "open")
-ELEVATED_JOINT_HEIGHT = 4.0
-ELEVATED_BRIEF = (f"高架名额要求木框架高度跨度至少 {ELEVATED_FRAME_HEIGHT:g} 格。"
-                  f"容器连接链上最近运动关节的建造位置须高于或等于固定底座最低块位置 {ELEVATED_JOINT_HEIGHT:g} 格。")
-MULTI_BASE_BRIEF = "同一台游戏机器使用唯一的起始块，构建至少两个在底层彼此分开的支座，由上部框架连为一体。"
-FRAME_BRIEFS = {"elevated": ELEVATED_BRIEF, "multi_base": MULTI_BASE_BRIEF,
-                "elevated_multi_base": ELEVATED_BRIEF + MULTI_BASE_BRIEF,
-                "h_frame": (
-                    "本名额探索吊桥式双侧框架。选定世界 X 或 Z 轴作为左右方向，建造过程始终沿用该约定。"
-                    "从上方沿 Y 轴俯视，底座应呈 H 形：两条分开的平行侧边在中段由横向部分连接。"
-                    "从正面看，左右侧边各有一处支柱，两柱之间留出中央活动空间。"
-                    "在建造总结中写出左右轴、两侧支柱和横向连接部分的实际方块 ID，以及能核对布局的视角。"
-                    "如果成品是中央单柱、十字底盘或其他形态，如实说明与目标的差别。"
-                ), "open": ""}
 CONSTRUCTION_CHECKS = (
     "核对 Wheel 输出面与直接安装的方块是否仍贴合。shift_block 后即使建造历史仍列为相连，也要核对实际几何位置。"
     "按本名额的设计意图选择游戏部件：需要按键控制启停或换向时可选 Wheel（ID 2），"
@@ -80,6 +68,11 @@ CONSTRUCTION_CHECKS = (
 
 def preferred_revision(candidate: dict) -> dict:
     return candidate["repair"] if candidate.get("preferred_revision") == "repair" else candidate
+
+
+def meets_distance_target(trial: dict) -> bool:
+    distance = trial.get("distance")
+    return trial.get("status") == "scored" and trial.get("valid") and distance is not None and distance >= TARGET_DISTANCE
 
 
 def trial_rank(score: dict) -> tuple:
@@ -793,6 +786,15 @@ async def finish_search(root, options, config, candidates, *, verification_root=
         "repair_attempts": sum("repair" in item for item in candidates),
         "repairs_preferred": sum(item.get("preferred_revision") == "repair" for item in candidates),
     }
+    if config.get("scorer") == SUPERFLAT_SCORER:
+        summary["distance_target"] = {
+            "distance": TARGET_DISTANCE,
+            "initial_candidate_ids": [item["id"] for item in candidates
+                                      if meets_distance_target(preferred_revision(item).get("initial", {}))],
+            "both_verifications_candidate_ids": [item["id"] for item in finalists
+                                                 if len(item["verification"]) == 2
+                                                 and all(meets_distance_target(trial) for trial in item["verification"])],
+        }
     if shape_search:
         summary["distinct_structures"] = len(shortlist)
         summary["exploration_frame_coverage"] = frame_coverage(candidates)

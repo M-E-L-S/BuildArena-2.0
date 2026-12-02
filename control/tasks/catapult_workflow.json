@@ -1,0 +1,18 @@
+{
+  "goal": "Build a catapult in Besiege from a single Starting Block. Maximize the net horizontal (world XZ) displacement of the Boulder center from the first recorded sample to its first ground contact under the team's scorer on native BuildArenaSuperflat. The qualification threshold is 20 game units. Keep aiming for greater distance after reaching it. Attach exactly one Boulder directly at the default inner f2 seat of exactly one Bomb Holder connected to the Starting Block. Use only the allowed palette. Include at least one meaningful ordered numeric parameter with multiple distinct values actually bound at its use site, and have the Improver select parameters for CMA-ES. Use real block control channels, zero-based timeline block indices, finite nonnegative event times, or an empty timeline for passive designs.",
+  "model": "deepseek-v4.1-flash-1017",
+  "build_mode": "interactive_mcp",
+  "template_packaging": "bind_saved_history",
+  "exploration_frames": "scripts.catapult_frames:FRAME_BRIEFS",
+  "allowed_blocks": [0, 1, 2, 5, 7, 9, 15, 16, 22, 30, 35, 36, 41, 63],
+  "validate_machine": "control.tasks.catapult_workflow:validate_machine",
+  "scorer": "control.tasks.catapult_workflow:evaluate",
+  "finalize": "control.tasks.catapult_workflow:verify_finalists",
+  "target": 20,
+  "rounds": 3,
+  "population": 10,
+  "max_repairs": 1,
+  "repair_unscored_baseline": true,
+  "observe": ["tipping", "initial_intersections", "first_obstruction", "over_limit"],
+  "cma": {"generations": 1, "population_size": 4, "simulation_batch_size": 5, "seed": 7}
+}

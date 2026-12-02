@@ -8,9 +8,10 @@ from .workflow import consult_with_reviews, digest, read, save
 
 def trial_evidence(trial):
     prefix = f"trial-{trial['id']}:"
-    refs = {prefix + "score": trial["score"]} if "score" in trial else {}
+    refs = {prefix + key: trial[key] for key in ("score", "params", "error")
+            if key in trial and trial[key] is not None}
     refs.update({prefix + key: value for key, value in trial.get("metrics", {}).items()
-                 if key != "score" and value is not None})
+                 if key not in {"score", "params", "error"} and value is not None})
     return refs
 
 
@@ -37,8 +38,7 @@ def check_report(report, trials, inspections, rules, best_id):
     for t in trials:
         refs.update(trial_evidence(t))
     cited = report.get("evidence")
-    if not isinstance(cited, list) or any(ref not in refs for ref in cited):
-        raise ValueError("Report evidence must cite available evidence IDs")
+    validate_citations(cited, refs, "Report")
     if report["evidence_quality"] != "insufficient" and not cited:
         raise ValueError("A supported finding requires evidence")
     covered = set()
@@ -54,13 +54,13 @@ def check_report(report, trials, inspections, rules, best_id):
         if item["observation"] not in {"observed", "not_observed", "insufficient"} or item["effect"] not in {
                 "fault", "intended", "beneficial", "unknown"}:
             raise ValueError("Invalid observation or effect")
-        local = trial_evidence(trial)
-        sim_metrics = set(local) - {f"trial-{trial_id}:score"} if trial.get("simulation") else set()
+        sim_metrics = {f"trial-{trial_id}:{key}" for key, value in trial.get("metrics", {}).items()
+                       if key not in {"score", "params", "error"} and value is not None
+                       and trial.get("simulation")}
         observations = sim_metrics | {key for key, value in inspections.items()
                                       if value["trial"] == trial_id and value["measured"]}
         evidence = item["evidence"]
-        if not isinstance(evidence, list) or any(key not in refs for key in evidence):
-            raise ValueError("Unknown assessment evidence")
+        validate_citations(evidence, refs, f"Trial {trial_id} {item['rule']} assessment")
         if item["effect"] in {"intended", "beneficial"} and item["observation"] != "observed":
             raise ValueError("An intended or beneficial effect requires an observed event")
         if item["observation"] == "insufficient":
@@ -73,6 +73,14 @@ def check_report(report, trials, inspections, rules, best_id):
     if rules - covered:
         raise ValueError("Review every requested static rule on the best trial, or mark it insufficient")
     return report
+
+
+def validate_citations(citations, available, label):
+    if not isinstance(citations, list):
+        raise ValueError(f"{label} evidence must be a list of evidence IDs")
+    unknown = [ref for ref in citations if not isinstance(ref, str) or ref not in available]
+    if unknown:
+        raise ValueError(f"{label} cites unavailable evidence IDs: {unknown!r}")
 
 
 def improve(stage, context, template, baseline, adapter):
@@ -132,9 +140,21 @@ def improve(stage, context, template, baseline, adapter):
         turn = root / f"decision-{len(batches):03d}"
         decision_dir = turn
         while True:
+            request_path = decision_dir / "request.json"
+            if request_path.is_file():
+                # Reuse the evidence list and correction text shown in a saved exchange.
+                previous = read(request_path)
+                for key in ("evidence_ids", "correction"):
+                    if key in previous:
+                        payload[key] = previous[key]
             decision, evidence = consult_with_reviews(decision_dir, "improver", payload, [row], adapter)
             register_evidence(state["inspections"], evidence, best["id"])
             try:
+                if isinstance(decision, dict) and "inspect" in decision:
+                    raise ValueError(
+                        "Return inspection calls as objects with candidate and tool in a nonempty inspect list, "
+                        "separately from vary and report."
+                    )
                 vary = decision["vary"]
                 if not isinstance(vary, list) or (vary and not remaining):
                     raise ValueError("Expected vary list within the remaining batch budget")
@@ -147,7 +167,16 @@ def improve(stage, context, template, baseline, adapter):
                 break
             except (KeyError, ValueError, TypeError) as exc:
                 if "correction" in payload:
-                    raise ValueError(f"Invalid corrected Improver decision in {decision_dir}: {exc}") from exc
+                    print(f"[{candidate}] Improver report rejected after correction: {exc}", flush=True)
+                    vary = []
+                    report = {"finding": f"Improver decision could not be validated: {exc}",
+                              "next_check": "Review the retained trial evidence before assigning a repair.",
+                              "evidence_quality": "insufficient", "evidence": [], "assessments": [
+                                  {"trial": best["id"], "rule": rule, "observation": "insufficient",
+                                   "effect": "unknown", "finding": "No validated assessment.", "evidence": []}
+                                  for rule in sorted(rules)]}
+                    state["reviews"].append({"after_batches": len(batches), "report": report})
+                    break
                 payload = {**payload, "correction": {"previous_reply": decision, "error": str(exc)}}
                 decision_dir = turn / "correction"
         if not vary:
