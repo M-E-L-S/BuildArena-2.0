@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from buildarena.search import BuildRejected, Evaluation, Parameter, Template
+from buildarena.search import BuildRejected, Evaluation, Parameter, RunFailed, Template
 from buildarena.search import workflow
 
 
@@ -39,6 +39,10 @@ class WorkflowTests(unittest.TestCase):
                      "scorer": __name__ + ":evaluate", "cma": {"generations": 1, "population_size": 2}}
         self.spec = __name__ + ":TEMPLATE"
 
+    def stop(self, trial=1):
+        return {"vary": [], "report": {"finding": "Fixture result", "next_check": "Compare wheel spacing",
+                "evidence_quality": "consistent", "evidence": [f"trial-{trial}:score"], "assessments": []}}
+
     def advance(self):
         return workflow.run(self.task, self.root)
 
@@ -53,6 +57,37 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(saved, {"issues": [], "reports": {"collision": report}})
             with self.assertRaisesRegex(BuildRejected, "first_obstruction"):
                 workflow.inspect(machine, controller, self.root, self.task, ["first_obstruction"])
+
+    def test_planner_requests_track_then_frame_before_dispatch(self):
+        stage = self.root / "source"
+        sim = stage / "baseline" / "simulation"
+        sim.mkdir(parents=True)
+        (sim / "machine_prepared.bsg").write_text('<Machine><Blocks><Block id="2" guid="w"/></Blocks></Machine>')
+        (sim / "telemetry.csv").write_text("sample_sequence,simulation_time,block_guid,x,y,z\n"
+                                          "0,0,w,0,0,0\n1,0.25,w,1,0,0\n2,0.5,w,2,0,0\n")
+        best = stage / "best.json"
+        workflow.save(best, {"simulation": str(sim)})
+        payload = {"feedback": [{"candidate": "parent", "best": str(best), "static": str(stage / "static.json")}]}
+        turn = self.root / "round-002"
+
+        def pending():
+            with self.assertRaises(workflow.AwaitingReply) as raised:
+                workflow.plan_round(turn, payload, None)
+            return {"requests": [str(raised.exception)]}
+
+        self.reply(pending(), "planner", {"inspect": [{"candidate": "parent", "tool": "tracks",
+                   "tracks": {"w": ["position"]}, "start_s": .2, "end_s": .4}]})
+        with patch("buildarena.telemetry_tracks.canonical_block_name", return_value="Wheel"):
+            second = pending()
+        req = self.reply(second, "planner", {"inspect": [{"candidate": "parent", "tool": "frame", "sample_sequence": 1}]})
+        self.assertEqual(req["reviews"][0]["result"]["series"][0]["samples"], [[1, .25, [1, 0, 0]]])
+        with patch("buildarena.search.planner_review.trajectory_png", return_value=b"PNG") as render:
+            third = pending()
+            plan = {"slots": [{"brief": "Inspect wheel mounting", "checks": []}]}
+            req = self.reply(third, "planner", plan)
+            self.assertEqual(Path(req["reviews"][1]["result"]["image"]).read_bytes(), b"PNG")
+            self.assertEqual(workflow.plan_round(turn, payload, None), plan)
+            render.assert_called_once()
 
     def reply(self, result, role, answer):
         path = Path(result["requests"][0])
@@ -69,6 +104,9 @@ class WorkflowTests(unittest.TestCase):
         request = self.reply(self.advance(), "improver", {"vary": ["control.pulse"]})
         self.assertEqual(request["baseline"]["score"], -.25)
         with patch(__name__ + ".evaluate", wraps=evaluate) as score:
+            pending = self.advance()
+            req = self.reply(pending, "improver", self.stop())
+            self.assertEqual(len(req["batch_trials"]), 2)
             completed = self.advance()
             self.assertEqual(completed, self.advance())
             self.assertEqual(score.call_count, 2)
@@ -87,7 +125,7 @@ class WorkflowTests(unittest.TestCase):
         for path in builders:
             self.reply({"requests": [path]}, "builder", {"template": self.spec, "params": {"design.width": 1}})
         for path in self.advance()["requests"]:
-            self.reply({"requests": [path]}, "improver", {"vary": []})
+            self.reply({"requests": [path]}, "improver", self.stop())
         plan = self.advance()
         request = self.reply(plan, "planner", {"slots": [
             {"checks": [], "brief": "A"}, {"checks": [], "brief": "B", "parent": "r001-001"}]})
@@ -103,3 +141,78 @@ class WorkflowTests(unittest.TestCase):
         Path(packet["machine"]["path"]).write_text("<changed/>")
         with self.assertRaisesRegex(ValueError, "hash differs"):
             self.advance()
+
+    def test_improver_switches_axes_and_checks_motion_before_final_report(self):
+        self.task["cma"]["generations"] = 3
+        self.task["observe"] = ["first_obstruction"]
+        self.reply(self.advance(), "planner", {"slots": [{"checks": [], "brief": "Observe wheel contact"}]})
+        self.reply(self.advance(), "builder", {"template": self.spec, "params": {"design.width": 1}})
+
+        def simulation(machine, controller, folder):
+            sim = folder / "simulation"
+            sim.mkdir()
+            (sim / "machine_prepared.bsg").write_text('<Machine><Blocks><Block id="2" guid="w"/></Blocks></Machine>')
+            (sim / "telemetry.csv").write_text("sample_sequence,simulation_time,block_guid,x,y,z\n0,0,w,0,0,0\n")
+            return TEMPLATE.evaluate(machine, controller, folder)
+
+        with patch("buildarena.offline_physics.assess", return_value={"first_obstruction": {"self_pairs": [[0, 1]]}}), \
+                patch(__name__ + ".evaluate", side_effect=simulation) as scorer:
+            self.reply(self.advance(), "improver", {"vary": ["control.pulse"]})
+            request = self.reply(self.advance(), "improver", {"vary": ["design.width"]})
+            self.assertEqual(request["remaining_generations"], 2)
+            self.assertEqual(len(request["batch_trials"]), 2)
+            request = self.reply(self.advance(), "improver", {"vary": ["design.width"]})
+            self.assertEqual(request["batch"]["phase"], 2)
+            pending = self.advance()
+            count = scorer.call_count
+            request = self.reply(pending, "improver", {"inspect": [
+                {"candidate": "r001-001", "trial": 2, "tool": "tracks", "tracks": {"w": ["position"]}},
+                {"candidate": "r001-001", "trial": "best", "tool": "frame", "sample_sequence": 0}]})
+            self.assertEqual(request["remaining_generations"], 0)
+            self.assertEqual(request["batch"]["generation"], 2)
+            with patch("buildarena.telemetry_tracks.canonical_block_name", return_value="Wheel"), \
+                    patch("buildarena.search.planner_review.trajectory_png", return_value=b"frame"):
+                pending = self.advance()
+            request = workflow.read(pending["requests"][0])
+            self.assertEqual(len(request["reviews"][0]["result"]["series"]), 1)
+            best = request["best_trial"]["id"]
+            ref = request["reviews"][1]["evidence_id"]
+            answer = self.stop(best)
+            answer["report"]["assessments"] = [{"trial": best, "rule": "first_obstruction",
+                "observation": "observed", "effect": "intended", "finding": "Expected wheel contact at frame 0",
+                "evidence": [ref]}]
+            self.reply(pending, "improver", answer)
+            final = self.advance()["best"]
+            self.assertEqual(final["improver_report"], answer["report"])
+            self.assertTrue(Path(ref).is_file())
+            ledger = workflow.read(final["search"])
+            self.assertEqual(len(ledger["trials"]), 7)
+            self.assertEqual([b["phase"] for b in ledger["batches"]], [1, 2, 2])
+            self.assertEqual(scorer.call_count, count)
+            self.assertEqual(self.advance()["best"], final)
+
+    def test_score_or_other_trial_cannot_overrule_static_prediction(self):
+        from buildarena.search.improver import check_report
+        trials = [{"id": n, "score": 1, "metrics": {"tilt": 0}, "simulation": "/sim"} for n in (1, 2)]
+        report = self.stop()["report"]
+        claim = {"trial": 1, "rule": "tipping", "observation": "not_observed", "effect": "unknown",
+                 "finding": "Did not tip within the recorded interval"}
+        for ref in ("trial-1:score", "trial-2:tilt"):
+            report["assessments"] = [{**claim, "evidence": [ref]}]
+            with self.assertRaisesRegex(ValueError, "same-trial"):
+                check_report(report, trials, {}, {"tipping"}, 1)
+
+    def test_unscored_baseline_goes_to_improver_without_rerun(self):
+        self.reply(self.advance(), "planner", {"slots": [{"checks": [], "brief": "Wheel"}]})
+        self.reply(self.advance(), "builder", {"template": self.spec, "params": {"design.width": 1}})
+        with patch(__name__ + ".evaluate", side_effect=RunFailed("tracking ended")) as score:
+            pending = self.advance()
+            self.assertEqual(self.advance(), pending)
+            req = self.reply(pending, "improver", {"vary": [], "report": {
+                "finding": "Tracking ended before measurement", "next_check": "Inspect recorder",
+                "evidence_quality": "insufficient", "evidence": [], "assessments": []}})
+            self.assertEqual(req["remaining_generations"], 0)
+            result = self.advance()
+            self.assertIsNone(result["best"])
+            self.assertEqual(result["candidates"][0]["improver_report"]["evidence_quality"], "insufficient")
+            score.assert_called_once()

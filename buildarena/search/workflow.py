@@ -14,7 +14,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 from control.controller_sdk.protocol import atomic_write_json as save
-from . import BuildRejected, Evaluation, RunFailed, run_cma_search
+from . import BuildRejected, Evaluation, RunFailed
 
 
 def read(path):
@@ -44,9 +44,24 @@ class AwaitingReply(Exception):
     pass
 
 
+PLANNER_REPAIR_GUIDANCE = (
+    "Before assigning checks, review the consequence of each named rule for this slot. "
+    "A matching static finding blocks that revision before simulation: it gets no new score, "
+    "trajectory, damage observation or keyframes for the Improver to verify. A blocked baseline "
+    "goes to the Fixer up to the repair budget; a blocked CMA variant is recorded as build_rejected. "
+    "Compare each proposed gate with the brief and any parent Improver evidence. If the behaviour "
+    "could be intentional, beneficial, or needs simulation to judge, leave that rule out of checks. "
+    "Rules listed in task.observe still produce a static report when omitted from checks. "
+    "For each rule you keep, state in the slot brief why its finding warrants blocking this design "
+    "before measuring it. An empty checks list is valid. The allowed-block constraint always applies."
+)
+
+
 def ask(folder, role, payload, adapter):
     request = {"role": role, **payload}
     request["request_id"] = digest(request)
+    if role == "planner":
+        request["repair_guidance"] = PLANNER_REPAIR_GUIDANCE
     path = folder / "request.json"
     save(path, request)
     reply = folder / "reply.json"
@@ -125,7 +140,10 @@ def inspect_and_score(machine, controller, folder, task, checks):
             from scripts.analyze_trial_recording import analyze_recording
             report = analyze_recording(simulation, machine_bsg=prepared[0], motion_metrics=metrics)
             metrics["recording"] = {"status": report["status"], "path": str(simulation / "trajectory/analysis.json")}
-    save(folder / "artifacts.json", {"machine": artifact(machine), "controller": artifact(controller)})
+    files = {"machine": artifact(machine), "controller": artifact(controller)}
+    if simulation.is_dir():
+        files["simulation"] = str(simulation)
+    save(folder / "artifacts.json", files)
     return Evaluation(result.score, metrics)
 
 
@@ -165,7 +183,12 @@ def run_candidate(job):
                     return inspect_and_score(machine, controller, folder, task, slot["checks"])
 
                 template = replace(source, space=space, evaluate=evaluate)
-                if handoff.exists() or design.get("handoff"):
+                failed_run = stage / "baseline-run-error.json"
+                if failed_run.exists():
+                    receipt = read(failed_run)
+                    if receipt["identity"] != identity:
+                        raise ValueError("Failed baseline and proposed design differ")
+                elif handoff.exists() or design.get("handoff"):
                     receipt = read(handoff if handoff.exists() else design["handoff"])
                     if receipt["identity"] != identity:
                         raise ValueError("Handoff task, template or parameters differ")
@@ -184,39 +207,28 @@ def run_candidate(job):
                     machine = template.build({k[7:]: v for k, v in params.items() if k.startswith("design.")}, baseline_dir)
                     control = template.control({k[8:]: v for k, v in params.items() if k.startswith("control.")},
                                                machine, baseline_dir)
-                    result = evaluate(machine, control, baseline_dir)
-                    receipt = {"identity": identity, **read(baseline_dir / "artifacts.json"), **asdict(result)}
-                    save(handoff, receipt)
+                    try:
+                        result = evaluate(machine, control, baseline_dir)
+                    except RunFailed as exc:
+                        receipt = {"identity": identity, "status": "run_error", "error": str(exc),
+                                   "metrics": exc.metrics or {}}
+                        if (baseline_dir / "simulation").is_dir():
+                            receipt["simulation"] = str(baseline_dir / "simulation")
+                        save(failed_run, receipt)
+                    else:
+                        receipt = {"identity": identity, **read(baseline_dir / "artifacts.json"), **asdict(result)}
+                        save(handoff, receipt)
                 break
             except BuildRejected as exc:
                 failure = {"reason": str(exc), "design": design, "directory": str(baseline_dir)}
                 save(refused, failure)
         else:
             raise BuildRejected(failure["reason"])
-        decision = ask(stage / "improver", "improver", {**context, "space": {k: asdict(p) for k, p in space.items()},
-                       "baseline": receipt, "static": str(baseline_dir / "static.json")}, adapter)
-        winner = receipt
-        winner_dir = baseline_dir
-        history = None
-        stop = "baseline_only"
-        if decision["vary"]:
-            output = stage / "search"
-            result = run_cma_search(replace(template, key=digest(receipt)), output,
-                                    vary=decision["vary"], baseline=Evaluation(receipt["score"], receipt["metrics"]),
-                                    **task["cma"])
-            best = result["best"]
-            stop = result["stop"]
-            history = str(output / "search.json")
-            if best["id"] != 1:
-                trial = output / f"trial-{best['id']:05d}"
-                winner_dir = trial
-                winner = {"identity": {**identity, "params": best["params"]}, **read(trial / "artifacts.json"),
-                          "score": best["score"], "metrics": best["metrics"]}
-        best_file = stage / "best.json"
-        save(best_file, winner)
-        feedback = {"status": stop, "score": winner["score"], "gain": winner["score"] - receipt["score"],
-                    "best": str(best_file), "metrics": winner["metrics"], "search": history,
-                    "static": str(winner_dir / "static.json"), "repairs": revision}
+        from .improver import improve
+        feedback = improve(stage, context, template, receipt, adapter)
+        feedback["repairs"] = revision
+        if feedback["status"] == "run_error":
+            feedback.update(design=design, directory=str(stage))
     except AwaitingReply as exc:
         return {"pending": str(exc)}
     except (BuildRejected, RunFailed) as exc:
@@ -226,6 +238,36 @@ def run_candidate(job):
     feedback.update(candidate=folder.name, slot={k: v for k, v in slot.items() if k != "parent_feedback"})
     save(done, feedback)
     return feedback
+
+
+def plan_round(directory, payload, adapter):
+    return consult_with_reviews(directory / "planner", "planner", payload, payload["feedback"], adapter)[0]
+
+
+def consult_with_reviews(folder, role, payload, archive, adapter):
+    from .planner_review import review
+    evidence = []
+    while True:
+        turn = folder if not evidence else folder / f"followup-{len(evidence):03d}"
+        request = {**payload, "reviews": evidence} if evidence else payload
+        answer = ask(turn, role, request, adapter)
+        if "inspect" not in answer:
+            return answer, evidence
+        calls = answer["inspect"]
+        if set(answer) != {"inspect"} or not isinstance(calls, list) or not calls:
+            raise ValueError(f"{role} must submit inspection calls separately from its decision")
+        for i, call in enumerate(calls):
+            destination = turn / f"inspection-{i:03d}"
+            destination.mkdir(exist_ok=True)
+            record = destination / "result.json"
+            if record.exists():
+                result = read(record)
+                if result["call"] != call:
+                    raise ValueError("Inspection request changed after execution")
+            else:
+                result = {"call": call, "result": review(archive, call, destination)}
+                save(record, result)
+            evidence.append({**result, "evidence_id": str(record)} if role == "improver" else result)
 
 
 def run(task, output, adapter=None, workers=1):
@@ -251,7 +293,7 @@ def run(task, output, adapter=None, workers=1):
             parents = {row["candidate"]: row for row in archive}
             variants = count // 2 if parents else 0
             try:
-                plan = ask(directory / "planner", "planner", {"task": task, "round": number, "feedback": archive,
+                plan = plan_round(directory, {"task": task, "round": number, "feedback": archive,
                            "explore": count - variants, "variants": variants}, adapter)
             except AwaitingReply as exc:
                 return {"status": "awaiting_reply", "requests": [str(exc)]}

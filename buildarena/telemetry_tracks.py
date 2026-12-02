@@ -52,7 +52,8 @@ def _value(row, field):
     return values if field in FIELDS else values[0]
 
 
-def extract_tracks(trajectory_csv: Path, tracks: dict, machine_bsg: Path | None = None) -> dict:
+def extract_tracks(trajectory_csv: Path, tracks: dict, machine_bsg: Path | None = None, *,
+                   output_dir: Path | None = None) -> dict:
     """Write selected samples separately and return a compact preview for the Agent."""
     validate_spec(tracks)
     path = trajectory_csv.resolve()
@@ -109,7 +110,7 @@ def extract_tracks(trajectory_csv: Path, tracks: dict, machine_bsg: Path | None 
                                         *(_value(row, f) for f in item["quantities"])])
 
     fingerprint = json.dumps([str(path), str(machine_bsg), tracks], sort_keys=True).encode()
-    output = path.with_name(f"{path.stem}.tracks-{hashlib.sha256(fingerprint).hexdigest()[:16]}.json")
+    output = (output_dir or path.parent) / f"{path.stem}.tracks-{hashlib.sha256(fingerprint).hexdigest()[:16]}.json"
     result = dict(schema="buildarena.telemetry_tracks.v1", trajectory_file=str(path),
                   tracks=tracks, unmatched_targets=sorted(tracks.keys() - matched),
                   available_names=sorted({n for n, _ in inventory.values() if n}),

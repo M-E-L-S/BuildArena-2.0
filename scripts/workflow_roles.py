@@ -7,17 +7,27 @@ import json
 import os
 from pathlib import Path
 
-from buildarena.search.workflow import read, save
+from buildarena.search.workflow import PLANNER_REPAIR_GUIDANCE, read, save
 from scripts.check_dashscope import AsyncOpenAI, BASE_URL, KEY_ENV, MODEL, request_text
 
 
 PROMPTS = {
     "planner": (
+        'Before assigning slots you can inspect any candidate in feedback. Return {"inspect":[...]} '
+        'and wait for the results. Repeat as needed. Each call has candidate, optional trial '
+        '("best", "baseline", or numeric search trial ID), and tool. "trials" lists trial IDs and failures; '
+        '"inventory" lists recorded blocks, GUIDs, columns and sample/time bounds; "tracks" takes '
+        'tracks mapping block names or GUIDs to quantities (position, velocity, angular_velocity, rotation, '
+        'direction or a recorded scalar) and optional start_s/end_s; "frame" takes exactly one of '
+        'time_s or sample_sequence. Narrow a time window or compare candidates to check a hypothesis. '
+        'When evidence suffices, stop inspecting and assign slots. '
         'Return {"slots":[{"brief":"...", "checks":[], "parent":null}]}. Fill exactly explore '
         'new slots and variants slots with a parent candidate ID. Use the goal, evidence, gain and '
-        'previous failures. Available checks are tipping, initial_intersections, first_obstruction '
+        'previous failures. Read each improver_report, its observational scope, effects and next_check before '
+        'assigning repair or changing a gate. Reinspect the cited trial if the interpretation is uncertain. '
+        'Available checks are tipping, initial_intersections, first_obstruction '
         'and over_limit. Select only warnings that require repair for this design. For a parent '
-        'needing repair set action to repair. Give concrete, distinct briefs.'
+        'needing repair set action to repair. Give concrete, distinct briefs. ' + PLANNER_REPAIR_GUIDANCE
     ),
     "builder": (
         'Return a JSON object with history, timeline and space. history is an ordered array of '
@@ -34,8 +44,20 @@ PROMPTS = {
         'evidence, preserve the useful structure and fix the requested conditions.'
     ),
     "improver": (
-        'Return {"vary":["design.example"]}. Select only ordered numeric parameters of the '
-        'fixed design. Use the baseline evidence. Return an empty array to keep the baseline.'
+        'After each CMA generation inspect batch_trials, static reports and remaining_generations. '
+        'You can issue {"inspect":[...]} repeatedly for this candidate: trials, inventory, static, tracks '
+        '(tracks mapping GUID/name to quantities and optional start_s/end_s), or frame '
+        '(time_s or sample_sequence). Use global numeric trial IDs, best or baseline. '
+        'Then return {"vary":["control.name"],"reason":"..."} to continue these ordered numeric axes or '
+        'choose other axes. At zero budget or to stop, return {"vary":[],"report":{...}}. '
+        'The report needs finding, next_check, evidence_quality (consistent/conflict/insufficient), '
+        'evidence (IDs from evidence_ids or successful inspection evidence_id), and assessments (array). '
+        'For each review_rules entry on best_trial, give trial (numeric ID), rule, observation '
+        '(observed/not_observed/insufficient), effect (fault/intended/beneficial/unknown), finding and evidence. '
+        'Compare measured motion with the static prediction for the same trial. Scope negative findings to the '
+        'observed interval. Explain intended effects using the design brief; cite comparison evidence for benefits. '
+        'A score alone cannot establish physical causation. For missing observations use insufficient/unknown. '
+        'You can attach the same report to intermediate decisions. Give Planner concrete recommendations.'
     ),
 }
 
@@ -44,6 +66,7 @@ async def consult(request):
     role = request["role"]
     instructions = PROMPTS[role]
     evidence = deepcopy(request)
+    evidence.pop("repair_guidance", None)  # Already in the Planner system message.
     images = []
     if role in ("builder", "fixer"):
         from buildarena.build import Machine
@@ -63,6 +86,12 @@ async def consult(request):
         if str(source.get("template", "")).endswith(".json"):
             evidence["source_design"] = read(source["template"])
         evidence["source_params"] = source.get("params")
+    if role in ("planner", "improver"):
+        for item in request.get("reviews", []):
+            if image_path := item["result"].get("image"):
+                png = base64.b64encode(Path(image_path).read_bytes()).decode()
+                images.extend([{"type": "text", "text": json.dumps(item["call"])},
+                               {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}}])
     if role == "planner":
         for row in evidence["feedback"][-request["task"]["population"]:]:
             if row.get("static"):
