@@ -7,14 +7,17 @@ from hashlib import sha256
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+from itertools import count
 import math
+import os
 from pathlib import Path
 import sqlite3
 import sys
+import traceback
 import xml.etree.ElementTree as ET
 
 from control.controller_sdk.protocol import atomic_write_json as save
-from . import BuildRejected, Evaluation, RunFailed
+from . import BuildRejected, Evaluation, RunFailed, run_cma_search
 
 
 def read(path):
@@ -103,7 +106,10 @@ def inspect(machine, controller, folder, task, checks):
             options = {k: v for k, v in options.items() if k == "ground_y"}
         elif controller.suffix.lower() == ".json" and read(controller).get("schema") == "buildarena.control_timeline.v2":
             options["timeline"] = controller
-        report = assess(machine, kind, **options)
+        try:
+            report = assess(machine, kind, **options)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise BuildRejected(f"Cannot assess {kind}: {exc}") from exc
         reports[kind] = report
         for rule in sorted(selected):
             if rule == "tipping":
@@ -150,12 +156,26 @@ def inspect_and_score(machine, controller, folder, task, checks):
 def run_candidate(job):
     folder, task, slot, adapter = job
     done = folder / "feedback.json"
+    record_delivery = task.get("build_mode") == "interactive_mcp" or task.get("require_legal_delivery", False)
+    delivery = folder / "legal_machine.json"
+    def verified_delivery():
+        record = read(delivery)
+        for key in ("machine", "controller"):
+            if artifact(record[key]["path"]) != record[key]:
+                raise ValueError(f"Delivered {key} changed: {delivery}")
+        return record
+
     if done.exists():
+        if record_delivery and delivery.exists():
+            verified_delivery()
         return read(done)
     context = {"task": task, "slot": slot, "candidate": folder.name}
     failure = None
     try:
-        for revision in range(task.get("max_repairs", 1) + 1):
+        budget = task.get("max_repairs", 1)
+        for revision in count():
+            if revision > budget:
+                raise BuildRejected(failure["reason"])
             stage = folder / f"revision-{revision}"
             role = "fixer" if revision or slot.get("action") == "repair" else "builder"
             refused = stage / "rejected.json"
@@ -168,9 +188,13 @@ def run_candidate(job):
             baseline_dir.mkdir(parents=True, exist_ok=True)
             handoff = stage / "handoff.json"
             try:
+                if "rejection" in design:
+                    raise BuildRejected(design["rejection"])
                 if design["template"].endswith(".json"):
                     from .history_template import from_history
-                    source = from_history(design["template"], symbol(task["scorer"]))
+                    validator = task.get("validate_machine")
+                    source = from_history(design["template"], symbol(task["scorer"]),
+                                          symbol(validator) if validator else None)
                 else:
                     source = symbol(design["template"])
                 space = dict(source.space)
@@ -188,7 +212,7 @@ def run_candidate(job):
                     receipt = read(failed_run)
                     if receipt["identity"] != identity:
                         raise ValueError("Failed baseline and proposed design differ")
-                elif handoff.exists() or design.get("handoff"):
+                elif handoff.exists() or (design.get("handoff") and not record_delivery):
                     receipt = read(handoff if handoff.exists() else design["handoff"])
                     if receipt["identity"] != identity:
                         raise ValueError("Handoff task, template or parameters differ")
@@ -210,6 +234,13 @@ def run_candidate(job):
                     try:
                         result = evaluate(machine, control, baseline_dir)
                     except RunFailed as exc:
+                        # A measured trajectory outcome also proves the machine passed the
+                        # task checks and ran, even when no distance can be awarded.
+                        if record_delivery and (exc.metrics or {}).get("outcome") and not delivery.exists():
+                            save(delivery, {"candidate": folder.name, "revision": revision,
+                                            "machine": artifact(machine), "controller": artifact(control),
+                                            "reason": str(exc), "metrics": exc.metrics,
+                                            "static": str(baseline_dir / "static.json")})
                         receipt = {"identity": identity, "status": "run_error", "error": str(exc),
                                    "metrics": exc.metrics or {}}
                         if (baseline_dir / "simulation").is_dir():
@@ -218,17 +249,69 @@ def run_candidate(job):
                     else:
                         receipt = {"identity": identity, **read(baseline_dir / "artifacts.json"), **asdict(result)}
                         save(handoff, receipt)
+                if receipt.get("status") == "run_error":
+                    if (task.get("repair_unscored_baseline") and revision < budget
+                            and receipt["metrics"].get("outcome")):
+                        failure = {"reason": receipt["error"], "metrics": receipt["metrics"], "design": design,
+                                   "directory": str(baseline_dir)}
+                        save(refused, failure)
+                        continue
+                elif record_delivery:
+                    save(delivery, {"candidate": folder.name, "revision": revision,
+                                    "machine": receipt["machine"], "controller": receipt["controller"],
+                                    "static": str(baseline_dir / "static.json")})
                 break
             except BuildRejected as exc:
                 failure = {"reason": str(exc), "design": design, "directory": str(baseline_dir)}
                 save(refused, failure)
+        if (stage / "improver/request.json").exists() and receipt.get("status") != "run_error":
+            payload = {**context, "space": {k: asdict(p) for k, p in space.items()},
+                       "baseline": receipt, "static": str(baseline_dir / "static.json")}
+            role_folder = stage / "improver"
+            decision = ask(role_folder, "improver", payload, adapter)
+            eligible = [k for k, p in space.items() if p.ordered and len(p.values) >= 2
+                        and all(type(v) in (int, float) for v in p.values)]
+            correction_sent = False
+            while True:
+                vary = decision.get("vary") if isinstance(decision, dict) else None
+                if (isinstance(vary, list) and all(isinstance(k, str) and k in eligible for k in vary)
+                        and len(set(vary)) == len(vary)):
+                    break
+                correction = {**payload, "previous_answer": decision, "allowed_parameters": eligible,
+                              "previous_request": role_folder.name,
+                              "error": 'Return {"vary": [...]} with distinct allowed parameter names, or {"vary": []}.'}
+                role_folder = stage / "improver" / f"correction-{digest(correction)[:16]}"
+                missing = not (role_folder / "reply.json").exists()
+                decision = ask(role_folder, "improver", correction, None if correction_sent else adapter)
+                correction_sent |= missing
+            winner = receipt
+            winner_dir = baseline_dir
+            history = None
+            stop = "baseline_only"
+            if decision["vary"]:
+                output = stage / "search"
+                result = run_cma_search(replace(template, key=digest(receipt)), output,
+                                        vary=decision["vary"], baseline=Evaluation(receipt["score"], receipt["metrics"]),
+                                        **task["cma"])
+                best = result["best"]
+                stop = result["stop"]
+                history = str(output / "search.json")
+                if best["id"] != 1:
+                    trial = output / f"trial-{best['id']:05d}"
+                    winner_dir = trial
+                    winner = {"identity": {**identity, "params": best["params"]}, **read(trial / "artifacts.json"),
+                              "score": best["score"], "metrics": best["metrics"]}
+            best_file = stage / "best.json"
+            save(best_file, winner)
+            feedback = {"status": stop, "score": winner["score"], "gain": winner["score"] - receipt["score"],
+                        "best": str(best_file), "metrics": winner["metrics"], "search": history,
+                        "static": str(winner_dir / "static.json"), "repairs": revision}
         else:
-            raise BuildRejected(failure["reason"])
-        from .improver import improve
-        feedback = improve(stage, context, template, receipt, adapter)
-        feedback["repairs"] = revision
-        if feedback["status"] == "run_error":
-            feedback.update(design=design, directory=str(stage))
+            from .improver import improve
+            feedback = improve(stage, context, template, receipt, adapter)
+            feedback["repairs"] = revision
+            if feedback["status"] == "run_error":
+                feedback.update(design=design, directory=str(stage))
     except AwaitingReply as exc:
         return {"pending": str(exc)}
     except (BuildRejected, RunFailed) as exc:
@@ -236,12 +319,26 @@ def run_candidate(job):
                     "reason": str(exc), "metrics": getattr(exc, "metrics", None) or {},
                     "design": design, "directory": str(stage)}
     feedback.update(candidate=folder.name, slot={k: v for k, v in slot.items() if k != "parent_feedback"})
+    if record_delivery and delivery.exists():
+        feedback["legal_machine"] = verified_delivery()
+        if "score" not in feedback and feedback["legal_machine"].get("reason"):
+            feedback.update(status="legal_unscored", reason=feedback["legal_machine"]["reason"],
+                            metrics=feedback["legal_machine"]["metrics"])
     save(done, feedback)
     return feedback
 
 
+def run_candidate_in_worker(job):
+    try:
+        return run_candidate(job)
+    except Exception:
+        # Some SDK exceptions (including nested MCP errors) cannot be unpickled.
+        folder = job[0]
+        raise RuntimeError(f"[{folder.name}] Candidate worker failed:\n{traceback.format_exc()}") from None
+
+
 def plan_round(directory, payload, adapter):
-    return consult_with_reviews(directory / "planner", "planner", payload, payload["feedback"], adapter)[0]
+    return consult_with_reviews(directory / "planner", "planner", payload, payload.get("feedback", []), adapter)[0]
 
 
 def consult_with_reviews(folder, role, payload, archive, adapter):
@@ -251,10 +348,13 @@ def consult_with_reviews(folder, role, payload, archive, adapter):
         turn = folder if not evidence else folder / f"followup-{len(evidence):03d}"
         request = {**payload, "reviews": evidence} if evidence else payload
         answer = ask(turn, role, request, adapter)
-        if "inspect" not in answer:
+        if not isinstance(answer, dict) or "inspect" not in answer:
             return answer, evidence
         calls = answer["inspect"]
-        if set(answer) != {"inspect"} or not isinstance(calls, list) or not calls:
+        if (set(answer) - {"inspect", "reason"} or not isinstance(calls, list) or not calls
+                or any(not isinstance(call, dict) for call in calls)):
+            if role == "improver":
+                return answer, evidence
             raise ValueError(f"{role} must submit inspection calls separately from its decision")
         for i, call in enumerate(calls):
             destination = turn / f"inspection-{i:03d}"
@@ -268,6 +368,47 @@ def consult_with_reviews(folder, role, payload, archive, adapter):
                 result = {"call": call, "result": review(archive, call, destination)}
                 save(record, result)
             evidence.append({**result, "evidence_id": str(record)} if role == "improver" else result)
+
+
+def plan_error(plan, count, variants, parents):
+    slots = plan.get("slots") if isinstance(plan, dict) else None
+    if not isinstance(slots, list) or len(slots) != count:
+        return f"Return exactly {count} slots."
+    for number, slot in enumerate(slots, 1):
+        if not isinstance(slot, dict) or not isinstance(slot.get("brief"), str):
+            return f"Slot {number} requires a brief."
+        if not isinstance(slot.get("checks"), list) or any(
+            not isinstance(rule, str) or rule not in RULES for rule in slot["checks"]
+        ):
+            return f"Slot {number} requires a list of supported checks."
+        parent = slot.get("parent")
+        if parent is not None and (not isinstance(parent, str) or parent not in parents):
+            return f"Slot {number} has unknown parent {parent!r}. Use a previous-round candidate ID."
+        if parent is None and slot.get("action") == "repair":
+            return f"Repair slot {number} requires a previous-round parent."
+    if sum(slot.get("parent") is not None for slot in slots) != variants:
+        return f"Use exactly {variants} parent slots and {count - variants} exploration slots."
+    return None
+
+
+def round_plan(directory, payload, parents, adapter):
+    folder = directory / "planner"
+    plan = plan_round(directory, payload, adapter)
+    committed = directory / "plan.json"
+    correction_sent = False
+    while error := plan_error(plan, payload["task"]["population"], payload["variants"], parents):
+        if committed.exists() and read(committed) == plan:
+            raise ValueError(f"Invalid dispatched plan: {error}")
+        correction = {**payload, "invalid_plan": plan, "error": error, "allowed_parent_ids": list(parents)}
+        # Keep the original exchange and replay saved corrections on resume.
+        # A repeated identical invalid answer needs its own request and receipt.
+        correction["previous_request"] = folder.name
+        folder = directory / "planner" / f"correction-{digest(correction)[:16]}"
+        missing = not (folder / "reply.json").exists()
+        plan, _ = consult_with_reviews(folder, "planner", correction, payload.get("feedback", []),
+                                       None if correction_sent else adapter)
+        correction_sent |= missing
+    return plan
 
 
 def run(task, output, adapter=None, workers=1):
@@ -287,25 +428,38 @@ def run(task, output, adapter=None, workers=1):
             raise ValueError("Task changed; use a new experiment directory")
         save(config, task)
         archive = []
+        frames = list(symbol(task["exploration_frames"]).items()) if task.get("exploration_frames") else []
+        exploration_index = 0
         for number in range(1, task["rounds"] + 1):
             directory = root / f"round-{number:03d}"
             count = task["population"]
             parents = {row["candidate"]: row for row in archive}
             variants = count // 2 if parents else 0
+            payload = {"task": task, "round": number, "feedback": archive,
+                       "explore": count - variants, "variants": variants}
+            if frames:
+                assigned = [frames[(exploration_index + i) % len(frames)] for i in range(count - variants)]
+                payload["exploration_assignments"] = [{"frame_target": target, "guidance": brief}
+                                                       for target, brief in assigned]
+                exploration_index += len(assigned)
             try:
-                plan = plan_round(directory, {"task": task, "round": number, "feedback": archive,
-                           "explore": count - variants, "variants": variants}, adapter)
+                plan = round_plan(directory, payload, parents, adapter)
             except AwaitingReply as exc:
                 return {"status": "awaiting_reply", "requests": [str(exc)]}
             slots = plan["slots"]
-            if len(slots) != count or sum(s.get("parent") is not None for s in slots) != variants:
-                raise ValueError("Planner must fill the declared exploration and variant slots")
+            if frames:
+                assignments = iter(payload["exploration_assignments"])
+                slots = [dict(slot) for slot in slots]
+                for slot in slots:
+                    slot.pop("frame_target", None)
+                    if slot.get("parent") is None:
+                        assignment = next(assignments)
+                        slot["frame_target"] = assignment["frame_target"]
+                        if assignment["guidance"]:
+                            slot["brief"] += "\n本名额的框架要求：" + assignment["guidance"]
+                plan = {**plan, "slots": slots}
             jobs = []
             for i, s in enumerate(slots, 1):
-                if set(s["checks"]) - RULES or not isinstance(s["brief"], str):
-                    raise ValueError("Invalid Planner brief or check name")
-                if s.get("action") == "repair" and s.get("parent") is None:
-                    raise ValueError("Repair slots require a parent")
                 parent = parents[s["parent"]] if s.get("parent") is not None else None
                 jobs.append((directory / f"r{number:03d}-{i:03d}", task, {**s, "parent_feedback": parent}, adapter))
             committed = directory / "plan.json"
@@ -316,7 +470,7 @@ def run(task, output, adapter=None, workers=1):
                 rows = list(map(run_candidate, jobs))
             else:
                 with ProcessPoolExecutor(max_workers=min(workers, count)) as pool:
-                    rows = list(pool.map(run_candidate, jobs))
+                    rows = list(pool.map(run_candidate_in_worker, jobs))
             pending = [row["pending"] for row in rows if "pending" in row]
             if pending:
                 return {"status": "awaiting_reply", "requests": pending}
@@ -324,6 +478,8 @@ def run(task, output, adapter=None, workers=1):
             save(directory / "feedback.json", {"candidates": rows})
         best = max((row for row in archive if "score" in row), key=lambda row: row["score"], default=None)
         summary = {"status": "complete", "best": best, "candidates": archive}
+        if task.get("finalize"):
+            summary["verification"] = symbol(task["finalize"])(task, root, archive)
         save(root / "summary.json", summary)
         return summary
 
@@ -334,7 +490,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--adapter", help="Importable module:function answering role requests")
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--live-preview", action="store_true", help="Show interactive MCP build updates in Besiege.")
     args = parser.parse_args()
+    if args.live_preview:
+        os.environ["BUILDARENA_WORKFLOW_PREVIEW"] = "all" if args.workers == 1 else "first"
     result = run(read(args.task), args.out, args.adapter, args.workers)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

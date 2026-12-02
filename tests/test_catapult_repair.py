@@ -109,11 +109,11 @@ class CatapultRepairTests(unittest.IsolatedAsyncioTestCase):
 
         def evaluate(candidates, directory, options):
             if directory.name == "round_01":
-                return [score(False, 0), score(True, 2)]
+                return [score(False, 0), score(True, 28)]
             if candidates[0]["id"] == "r01_01":
                 self.assertEqual(Path(candidates[0]["bsg"]).parent.name, "repair")
-                return [score(True, 4)]
-            return [score(True, 2)]
+                return [score(True, 20)]
+            return [score(True, 21 if directory.name.endswith("_1") else 19)]
 
         options = SimpleNamespace(strategy="diverse", rounds=1, population=2, spacing=100., duration=8., catalog=Path("catalog"))
         with TemporaryDirectory() as tmp, patch.object(search, "generate_candidate", side_effect=build), patch.object(
@@ -124,6 +124,9 @@ class CatapultRepairTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(attempts, ["r01_01"])
         self.assertEqual(summary["build_mode"], "interactive_mcp")
+        self.assertEqual(summary["distance_target"], {"distance": 20.0,
+                         "initial_candidate_ids": ["r01_01", "r01_02"],
+                         "both_verifications_candidate_ids": ["r01_01"]})
         self.assertEqual([r["frame_target"] for r in records], ["elevated", "multi_base"])
         self.assertEqual(records[0]["preferred_revision"], "repair")
         self.assertFalse(records[0]["initial"]["valid"])

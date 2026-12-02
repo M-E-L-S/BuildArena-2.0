@@ -2,7 +2,7 @@ import argparse
 import inspect
 import re
 import tomllib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -63,7 +63,9 @@ def _get_specimen() -> Machine:
 def _save_machine_to_file(*, machine: Machine, spawn_y: float | None = None) -> None:
     if not machine.started:
         raise RuntimeError("Cannot save machine before start() has created the Starting Block.")
-    machine.to_file(output_dir=machine.save_dir, spawn_y=spawn_y)
+    # MCP reserves stdout for JSON-RPC. The synchronous exporter prints a save receipt.
+    with redirect_stdout(sys.stderr):
+        machine.to_file(output_dir=machine.save_dir, spawn_y=spawn_y)
 
 
 def _validate_machine_name(*, machine_name: str) -> str:

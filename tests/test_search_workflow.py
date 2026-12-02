@@ -1,3 +1,4 @@
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -30,6 +31,14 @@ TEMPLATE = Template("workflow-test/v1", {
 }, build, control, evaluate)
 
 
+def disconnected_mcp(request, folder):
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    error = McpError(ErrorData(code=-32000, message="Connection closed"))
+    raise ExceptionGroup("MCP startup failed", [error])
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -45,6 +54,69 @@ class WorkflowTests(unittest.TestCase):
 
     def advance(self):
         return workflow.run(self.task, self.root)
+
+    def test_worker_preserves_mcp_exception_without_breaking_pool(self):
+        job = (self.root / "r001-001", self.task, {"brief": "Fixture", "checks": []},
+               __name__ + ":disconnected_mcp")
+        with ProcessPoolExecutor(max_workers=1) as pool:
+            failed = pool.submit(workflow.run_candidate_in_worker, job)
+            with self.assertRaisesRegex(RuntimeError, r"\[r001-001\] Candidate worker failed"):
+                failed.result()
+            self.assertIn("McpError: Connection closed", str(failed.exception()))
+            self.assertEqual(pool.submit(abs, -1).result(), 1)
+
+    def test_frame_rotation_survives_resume_and_skips_interleaved_variants(self):
+        from scripts.catapult_frames import FRAME_BRIEFS, FRAME_CYCLE
+        self.task.update(rounds=3, population=3, exploration_frames="scripts.catapult_frames:FRAME_BRIEFS")
+        def finish(job):
+            folder, _, slot, _ = job
+            return {"candidate": folder.name, "slot": slot}
+        targets = []
+        with patch.object(workflow, "run_candidate", side_effect=finish):
+            for number in range(1, 4):
+                pending = self.advance()
+                request = workflow.read(pending["requests"][0])
+                slots = [{"brief": "test", "checks": [], "frame_target": "ignored"} for _ in range(3)]
+                if number > 1:
+                    slots[1]["parent"] = "r001-001"
+                self.reply(pending, "planner", {"slots": slots})
+                result = self.advance()
+                saved = workflow.read(self.root / f"round-{number:03d}/plan.json")["slots"]
+                actual = [s["frame_target"] for s in saved if s.get("parent") is None]
+                self.assertEqual(actual, [s["frame_target"] for s in request["exploration_assignments"]])
+                for slot in saved:
+                    if slot.get("parent"):
+                        self.assertNotIn("frame_target", slot)
+                        self.assertEqual(slot["brief"], "test")
+                    else:
+                        self.assertIn(FRAME_BRIEFS[slot["frame_target"]], slot["brief"])
+                targets.extend(actual)
+            self.assertEqual(result["status"], "complete")
+            self.assertEqual(self.advance(), result)
+        self.assertEqual(targets, list(FRAME_CYCLE) + list(FRAME_CYCLE[:2]))
+
+    def test_cached_unknown_parent_requests_correction_and_resumes(self):
+        parents = {"r001-001": {"candidate": "r001-001", "status": "build_rejected"}}
+        payload = {"task": {"population": 2}, "variants": 1}
+        def get_plan():
+            return workflow.round_plan(self.root, payload, parents, None)
+        def supply(path, answer):
+            request = workflow.read(path)
+            workflow.save(path.with_name("reply.json"), {"request_id": request["request_id"], "answer": answer})
+        plan = {"slots": [{"brief": "Explore", "checks": []},
+                          {"brief": "Repair", "checks": [], "parent": "explore-A"}]}
+        with self.assertRaises(workflow.AwaitingReply) as initial:
+            get_plan()
+        original = Path(str(initial.exception))
+        supply(original, plan)
+        with self.assertRaises(workflow.AwaitingReply) as correction:
+            get_plan()
+        path = Path(str(correction.exception))
+        self.assertEqual(workflow.read(path)["allowed_parent_ids"], list(parents))
+        corrected = {"slots": [plan["slots"][0], {**plan["slots"][1], "parent": "r001-001"}]}
+        supply(path, corrected)
+        self.assertEqual(get_plan(), corrected)
+        self.assertEqual(workflow.read(original.with_name("reply.json"))["answer"], plan)
 
     def test_only_planner_selected_findings_require_repair(self):
         machine = build({"width": 1}, self.root)
@@ -75,7 +147,8 @@ class WorkflowTests(unittest.TestCase):
                 workflow.plan_round(turn, payload, None)
             return {"requests": [str(raised.exception)]}
 
-        self.reply(pending(), "planner", {"inspect": [{"candidate": "parent", "tool": "tracks",
+        self.reply(pending(), "planner", {"reason": "Check the middle of the trajectory",
+                   "inspect": [{"candidate": "parent", "tool": "tracks",
                    "tracks": {"w": ["position"]}, "start_s": .2, "end_s": .4}]})
         with patch("buildarena.telemetry_tracks.canonical_block_name", return_value="Wheel"):
             second = pending()
@@ -101,7 +174,9 @@ class WorkflowTests(unittest.TestCase):
         self.reply(self.advance(), "builder", {"template": self.spec})
         request = self.reply(self.advance(), "fixer", {"template": self.spec, "params": {"design.width": 1}})
         self.assertIn("allowed_blocks", request["previous_failure"]["reason"])
+        self.reply(self.advance(), "improver", [{"control.pulse": 0.5}])
         request = self.reply(self.advance(), "improver", {"vary": ["control.pulse"]})
+        self.assertEqual(request["correction"]["previous_reply"], [{"control.pulse": 0.5}])
         self.assertEqual(request["baseline"]["score"], -.25)
         with patch(__name__ + ".evaluate", wraps=evaluate) as score:
             pending = self.advance()
@@ -193,14 +268,31 @@ class WorkflowTests(unittest.TestCase):
 
     def test_score_or_other_trial_cannot_overrule_static_prediction(self):
         from buildarena.search.improver import check_report
-        trials = [{"id": n, "score": 1, "metrics": {"tilt": 0}, "simulation": "/sim"} for n in (1, 2)]
+        trials = [{"id": n, "score": 1, "params": {"width": 1}, "metrics": {"tilt": 0},
+                   "simulation": "/sim"} for n in (1, 2)]
         report = self.stop()["report"]
         claim = {"trial": 1, "rule": "tipping", "observation": "not_observed", "effect": "unknown",
                  "finding": "Did not tip within the recorded interval"}
-        for ref in ("trial-1:score", "trial-2:tilt"):
+        for ref in ("trial-1:score", "trial-1:params", "trial-2:tilt"):
             report["assessments"] = [{**claim, "evidence": [ref]}]
             with self.assertRaisesRegex(ValueError, "same-trial"):
                 check_report(report, trials, {}, {"tipping"}, 1)
+
+    def test_invalid_corrected_report_preserves_measured_result_on_resume(self):
+        self.reply(self.advance(), "planner", {"slots": [{"checks": [], "brief": "Wheel"}]})
+        self.reply(self.advance(), "builder", {"template": self.spec, "params": {"design.width": 1}})
+        reply = self.stop()
+        reply["report"]["evidence"] = ["trial-1:unknown"]
+        mixed = {**reply, "inspect": [{"candidate": "r001-001", "tool": "trials"}]}
+        request = self.reply(self.advance(), "improver", mixed)
+        self.assertIn("trial-1:params", request["evidence_ids"])
+        request = self.reply(self.advance(), "improver", reply)
+        self.assertIn("separately from vary and report", request["correction"]["error"])
+        with patch(__name__ + ".evaluate", side_effect=AssertionError("replayed baseline")):
+            result = self.advance()
+            self.assertEqual(self.advance(), result)
+        self.assertEqual(result["best"]["score"], -.25)
+        self.assertEqual(result["best"]["improver_report"]["evidence_quality"], "insufficient")
 
     def test_unscored_baseline_goes_to_improver_without_rerun(self):
         self.reply(self.advance(), "planner", {"slots": [{"checks": [], "brief": "Wheel"}]})
