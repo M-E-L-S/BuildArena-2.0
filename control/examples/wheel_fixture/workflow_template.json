@@ -1,0 +1,21 @@
+{
+  "history": [
+    {"op":"start","params":{}},
+    {"op":"attach_block_to","params":{"base_block":1,"face":"f4","new_block":"Wheel"}},
+    {"op":"attach_block_to","params":{"base_block":1,"face":"f5","new_block":"Wheel"}},
+    {"op":"shift_block","params":{"block_id":2,"shift_real":[0,0,{"parameter":"hub_offset"}]}}
+  ],
+  "timeline": {
+    "schema":"buildarena.control_timeline.v2",
+    "events":[
+      {"time":0,"block":1,"channel":"ForwardKey","value":1},
+      {"time":0,"block":2,"channel":"ForwardKey","value":1},
+      {"time":{"parameter":"pulse_s"},"block":1,"channel":"ForwardKey","value":0},
+      {"time":{"parameter":"pulse_s"},"block":2,"channel":"ForwardKey","value":0}
+    ]
+  },
+  "space": {
+    "design.hub_offset":{"values":[0.0,0.1,0.2],"ordered":true,"default":0.0,"description":"Wheel displacement along Z"},
+    "control.pulse_s":{"values":[0.25,0.5,0.75,1.0],"ordered":true,"default":0.5,"description":"Drive duration in simulation seconds"}
+  }
+}

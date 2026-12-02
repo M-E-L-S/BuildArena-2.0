@@ -323,6 +323,7 @@ def assess_collisions(machine: str | None = None, timeline: str | None = None,
                       duration_s: float | None = None, ground_y: float | None = None,
                       gravity: float = 32.8) -> dict:
     """Offline solid pairs, ground clearance and first sampled obstruction for a fixed-base motion.
+    Free Boulder payloads are excluded from collision checks.
     Supply a BSG/history or omit for the active build. Optional v2 command timeline uses zero-based
     block indices or matching GUIDs. Set duration_s for automatic drives. Supports Wheel/SpinningBlock.
     BSG ground defaults to y=0, authored ground to the lowest solid.

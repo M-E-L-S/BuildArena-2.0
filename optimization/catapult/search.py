@@ -11,7 +11,7 @@ from buildarena.search.cma import CMAES
 
 from .model import Experiment
 
-BatchObjective = Callable[[list[dict[str, float | int]]], Sequence[float]]
+BatchObjective = Callable[[list[dict[str, float | int]]], Sequence[float | None]]
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class Trial:
     index: int
     generation: int
     parameters: dict[str, float | int]
-    score: float
+    score: float | None
 
 
 @dataclass(frozen=True)
@@ -29,16 +29,15 @@ class SearchResult:
     trials: tuple[Trial, ...]
 
     @property
-    def best(self) -> Trial:
-        if not self.trials:
-            raise ValueError("Search contains no trials.")
-        return max(self.trials, key=lambda trial: trial.score)
+    def best(self) -> Trial | None:
+        return max((trial for trial in self.trials if trial.score is not None),
+                   key=lambda trial: trial.score, default=None)
 
     def as_dict(self) -> dict:
         return {
             "method": self.method,
             "seed": self.seed,
-            "best": asdict(self.best),
+            "best": asdict(best) if (best := self.best) is not None else None,
             "trials": [asdict(trial) for trial in self.trials],
         }
 
@@ -56,7 +55,7 @@ def _evaluate(
     if len(scores) != len(candidates):
         raise ValueError(f"Objective returned {len(scores)} scores for {len(candidates)} candidates.")
     return [
-        Trial(start + index, generation, candidate, float(score))
+        Trial(start + index, generation, candidate, None if score is None else float(score))
         for index, (candidate, score) in enumerate(zip(candidates, scores, strict=True))
     ]
 
@@ -106,5 +105,11 @@ def cma_es_search(
             experiment, objective, points, generation=generation, start=len(trials)
         )
         trials.extend(generation_trials)
-        optimizer.tell(points, [trial.score for trial in generation_trials])
+        valid = [(point, trial.score) for point, trial in zip(points, generation_trials, strict=True)
+                 if trial.score is not None]
+        if valid:
+            valid_points, scores = zip(*valid)
+            optimizer.tell(valid_points, scores)
+        else:
+            optimizer.reject_generation()
     return SearchResult("cma-es", seed, tuple(trials))

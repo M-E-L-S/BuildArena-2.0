@@ -8,7 +8,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+
+from buildarena.search import RunFailed
 
 from .model import Experiment
 from .scoring import score_telemetry
@@ -25,7 +26,7 @@ class BesiegeEvaluator:
         self.controller = Path(__file__).with_name("controller.py")
         self.next_index = 0
 
-    def __call__(self, candidates: list[dict[str, float | int]]) -> list[float]:
+    def __call__(self, candidates: list[dict[str, float | int]]) -> list[float | None]:
         start = self.next_index
         self.next_index += len(candidates)
         batch_size = int(self.experiment.simulation.get("batch_size", len(candidates)))
@@ -34,7 +35,7 @@ class BesiegeEvaluator:
         with ThreadPoolExecutor(max_workers=batch_size) as executor:
             return list(executor.map(lambda job: self._evaluate(*job), jobs))
 
-    def _evaluate(self, index: int, candidate: dict[str, float | int], batch_size: int) -> float:
+    def _evaluate(self, index: int, candidate: dict[str, float | int], batch_size: int) -> float | None:
         run_dir = self.output_dir / "runs" / f"trial-{index:05d}"
         run_dir.mkdir(parents=True, exist_ok=False)
         plan_path = run_dir / "candidate_plan.json"
@@ -74,18 +75,11 @@ class BesiegeEvaluator:
             completed.stdout + ("\nSTDERR:\n" + completed.stderr if completed.stderr else ""),
             encoding="utf-8",
         )
-        error = None
-        telemetry = run_dir / "telemetry.csv"
-        if completed.returncode != 0:
-            error = f"Besiege run exited with code {completed.returncode}."
-        elif not telemetry.is_file():
-            error = "Besiege run produced no telemetry.csv."
-        if error:
-            score = float(self.experiment.scoring.get("failure_score", -100.0))
-            result: dict[str, Any] = {"score": score, "error": error}
-        else:
+        try:
+            if completed.returncode != 0:
+                raise RunFailed(f"Besiege run exited with code {completed.returncode}.")
             metrics = score_telemetry(
-                telemetry,
+                run_dir / "telemetry.csv",
                 projectile_guid=self.experiment.projectile_guid,
                 holder_guid=self.experiment.holder_guid,
                 base_guids=self.experiment.base_guids,
@@ -93,8 +87,11 @@ class BesiegeEvaluator:
             )
             score = metrics.score
             result = metrics.as_dict()
+        except RunFailed as exc:
+            score = None
+            result = {"score": None, "error": str(exc), **(exc.metrics or {})}
         (run_dir / "evaluation.json").write_text(
             json.dumps({"trial": index, "parameters": candidate, **result}, indent=2) + "\n",
             encoding="utf-8",
         )
-        return float(score)
+        return score

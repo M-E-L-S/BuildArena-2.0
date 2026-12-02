@@ -121,7 +121,7 @@ projectile, holder, and base feedback for every run.  Generic templates must
 explicitly list the ordered numeric parameters passed to CMA-ES; topology and
 categorical values remain fixed at defaults supplied by the outer search.
 
-Each run writes `trials.csv`, `search_result.json`, and one directory per simulation candidate. Failed runs receive `scoring.failure_score` instead of stopping the complete search.
+Each run writes `trials.csv`, `search_result.json`, and one directory per simulation candidate. Missing required telemetry produces an unscored trial, excluded from ranking and CMA updates. An observed task failure receives `scoring.failure_score`.
 
 The scorer uses the projectile's first post-apex ground crossing, not its final rolling position. Its headline objective is forward range minus lateral-error and base-motion penalties. Keep all algorithms on the same machine, scoring configuration, simulation budget, and random-seed protocol for a fair comparison.
 

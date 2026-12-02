@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from optimization.catapult.model import load_experiment
 from optimization.catapult.framework import cma_es_template_search, template_from_experiment
 from optimization.catapult.scoring import score_telemetry
 from optimization.catapult.search import cma_es_search, random_search
-from buildarena.search import Evaluation, Parameter, Template
+from buildarena.search import Evaluation, Parameter, RunFailed, Template
 
 
 def _configuration(path: Path) -> Path:
@@ -42,6 +43,46 @@ class CatapultOptimizationTests(unittest.TestCase):
             plan = experiment.render_plan({"mass": 1.5, "release": 2.25})
             self.assertEqual(plan["sliders"][0]["value"], 1.5)
             self.assertEqual(plan["events"][0]["time"], 2.25)
+
+    def test_missing_projectile_samples_fail_native_validation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            experiment = load_experiment(_configuration(root))
+            template = template_from_experiment(experiment, grid_step=.2)
+            telemetry = root / "telemetry.csv"
+            telemetry.write_text("simulation_time,block_guid,x,y,z\n", encoding="utf-8")
+            output = root / "search"
+            with patch("optimization.catapult.framework.simulate", return_value=root):
+                result = cma_es_template_search(template, output, generations=1)
+            self.assertIsNone(result.as_dict()["best"])
+            trial, = json.loads((output / "search.json").read_text())["trials"]
+            self.assertEqual(trial["status"], "run_error")
+            self.assertEqual(trial["metrics"]["samples"], 0)
+            self.assertIsNone(result.trials[0].score)
+
+    def test_insufficient_required_tracks_are_unscored(self):
+        with TemporaryDirectory() as directory:
+            telemetry = Path(directory) / "telemetry.csv"
+            header = "simulation_time,block_guid,x,y,z\n"
+            points = "0,stone,0,1,0\n1,stone,0,1,0\n2,stone,0,1,0\n"
+            for rows, guid, config in ((points.splitlines(True)[0], "stone", {}),
+                                       (points, "base", {}),
+                                       (points, "holder", {"holder_separation": 1})):
+                telemetry.write_text(header + rows, encoding="utf-8")
+                with self.subTest(guid=guid), self.assertRaises(RunFailed) as raised:
+                    score_telemetry(telemetry, projectile_guid="stone", base_guids=("base",),
+                                    holder_guid="holder", config=config)
+                self.assertEqual(raised.exception.metrics["block_guid"], guid)
+
+    def test_legacy_cma_excludes_unscored_trials(self):
+        with TemporaryDirectory() as directory:
+            experiment = load_experiment(_configuration(Path(directory)))
+            with patch("optimization.catapult.search.CMAES.tell", autospec=True) as update:
+                result = cma_es_search(experiment, lambda candidates: [None, -150.0],
+                                       generations=1, population_size=2)
+            self.assertEqual(list(update.call_args.args[2]), [-150.0])
+            self.assertEqual(result.best.score, -150.0)
+            self.assertIsNone(result.trials[0].score)
 
     def test_configuration_rejects_out_of_range_candidate(self):
         with TemporaryDirectory() as directory:

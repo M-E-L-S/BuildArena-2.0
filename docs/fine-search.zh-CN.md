@@ -1,5 +1,7 @@
 # 精细搜索器
 
+跨机器、跨代运行见[大搜索与小搜索](search-workflow.zh-CN.md)。
+
 机器模板声明可调参数及其在建造或控制代码中的用途。Agent 提交一份策略 JSON，搜索器按策略生成具体参数，依次执行 `build → control → evaluate`，并最大化 `evaluate` 返回的分数。
 
 ## 运行第一个实验

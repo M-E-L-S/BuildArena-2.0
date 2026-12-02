@@ -44,9 +44,14 @@ def assess(source, kind, timeline=None, duration_s=None, ground_y=None, gravity=
     placed = [p for parts in rest for p in parts]
     if not placed:
         raise ValueError("No solid collider geometry available.")
+    # A free Boulder does not follow the fixed-base motion model.
+    collision_rest = [parts if body.name != "Boulder" else []
+                      for body, parts in zip(model.bodies, rest)]
+    collision_parts = [part for parts in collision_rest for part in parts]
     if ground_y is None:
         use_spawn = isinstance(source, Path) and source.suffix.lower() == ".bsg" and kind != "stability"
-        ground_y = 0. if use_spawn else min(p.low[1] for p in placed)
+        ground_parts = placed if kind == "stability" else collision_parts
+        ground_y = 0. if use_spawn else min((p.low[1] for p in ground_parts), default=0.)
     if not math.isfinite(ground_y):
         raise ValueError("ground_y must be finite.")
     cuts = Cuts(model)
@@ -79,8 +84,8 @@ def assess(source, kind, timeline=None, duration_s=None, ground_y=None, gravity=
     if not math.isfinite(duration_s) or duration_s < 0:
         raise ValueError("duration_s must be finite and nonnegative.")
     rotors = make_rotors(model, cuts) if duration_s else {}
-    baseline = overlaps(placed)
-    initial_low = {i: min(p.low[1] for p in parts) for i, parts in enumerate(rest) if parts}
+    baseline = overlaps(collision_parts)
+    initial_low = {i: min(p.low[1] for p in parts) for i, parts in enumerate(collision_rest) if parts}
     report.update(initial_intersections=[dict(blocks=list(pair), depth=v) for pair, v in sorted(baseline.items())],
                   initial_ground_clearance={str(i): float(y-ground_y) for i, y in initial_low.items()},
                   first_obstruction=None, drive_path=[], fixed_base_index=model.root,
@@ -139,7 +144,7 @@ def assess(source, kind, timeline=None, duration_s=None, ground_y=None, gravity=
                 transforms[r.group] = r.pose(old[i] + (r.angle-old[i]) * fraction)
             placed = []
             ground_hits = []
-            for i, parts in enumerate(rest):
+            for i, parts in enumerate(collision_rest):
                 if i in rotors_by_block and parts:
                     parts = [p.placed(transforms[i]) for p in model.bodies[i].solids]
                     low = min(p.low[1] for p in parts)

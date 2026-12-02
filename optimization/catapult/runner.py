@@ -76,6 +76,8 @@ def main() -> int:
         if args.count < 1:
             parser.error("--count must be positive")
         saved = json.loads(args.result.read_text(encoding="utf-8"))["best"]
+        if saved is None:
+            parser.error("Saved search has no scored candidate to repeat.")
         candidate = saved["parameters"]
         expected = {spec.name for spec in experiment.parameters}
         if set(candidate) != expected:
@@ -132,9 +134,12 @@ def main() -> int:
             failure_score=float(experiment.scoring.get("failure_score", -100.0)),
         )
     _write_result(args.output, result)
+    if result.best is None:
+        print("No candidate produced a valid evaluation.")
+        return 2
     if "holder_separation" in experiment.scoring and all(
         trial.score == float(experiment.scoring.get("failure_score", -100.0))
-        for trial in result.trials
+        for trial in result.trials if trial.score is not None
     ):
         print("No candidate passed the launch, landing, and stability checks.")
         return 2

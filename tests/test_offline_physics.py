@@ -33,7 +33,7 @@ class PhysicsTests(unittest.TestCase):
             2: dict(name="Wheel", colliders=[primitive(center=(1, 0, .3), size=(.3, .2, .2)),
                                               primitive("sphere", layer=22, trigger=True)]),
             35: dict(name="Ballast", colliders=[primitive(size=(.2, .2, .2))]),
-            36: dict(name="Sphere", colliders=[primitive("sphere")]),
+            36: dict(name="Boulder", colliders=[primitive("sphere")]),
         }
         for mock in (patch("buildarena.offline_model.get_block_registry_path", return_value=registry),
                      patch("buildarena.offline_model.load_dump", return_value=self.prefabs)):
@@ -174,6 +174,20 @@ class PhysicsTests(unittest.TestCase):
         ground = self.run_check("collision", timeline=self.timeline("BackwardKey"), duration_s=.5,
                                 ground_y=-.5)["first_obstruction"]
         self.assertEqual(ground["ground_blocks"], [1])
+
+    def test_boulders_do_not_mask_later_mechanical_obstructions(self):
+        self.add(2, (0, 0, .5))
+        self.add(36)  # Initially inside the starting block.
+        self.add(36, (0, 1, .8))  # In the wheel's swept path.
+        options = dict(timeline=self.timeline(), duration_s=.5, ground_y=-2)
+        for kind in ("collision", "structure"):
+            report = self.run_check(kind, **options)
+            self.assertEqual(report["initial_intersections"], [])
+            self.assertIsNone(report["first_obstruction"])
+            self.assertAlmostEqual(report["evaluated_until_s"], .5)
+        self.add(35, (0, 1, .8))
+        hit = self.run_check("collision", **options)["first_obstruction"]
+        self.assertEqual(hit["self_pairs"], [[1, 4]])
 
     def test_finite_motor_torque_against_gravity(self):
         self.add(2, (0, 0, .5), **{"bmt-acceleration": .1, "bmt-speed": 2})

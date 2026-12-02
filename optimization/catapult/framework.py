@@ -104,7 +104,7 @@ def template_from_experiment(experiment: Experiment, *, grid_step: float = 0.05)
         return Evaluation(result.score, result.as_dict())
 
     return Template(
-        key="fixed_trebuchet_high_arc/template-cma-v2",
+        key="fixed_trebuchet_high_arc/template-cma-v3",
         space=space, build=build, control=control, evaluate=evaluate,
     )
 
@@ -138,7 +138,7 @@ def cma_es_template_search(
     trials = tuple(
         Trial(
             int(trial["id"]) - 1, int(trial.get("generation", -1)),
-            dict(trial["params"]), float(trial.get("score", failure_score)),
+            dict(trial["params"]), trial.get("score") if trial["status"] == "ok" else None,
         )
         for trial in result["trials"]
     )

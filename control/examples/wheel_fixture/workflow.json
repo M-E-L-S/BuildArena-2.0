@@ -1,0 +1,9 @@
+{
+  "goal": "Match a wheel spacing of 1.4 and a drive pulse of 0.75 seconds.",
+  "allowed_blocks": [0, 2],
+  "scorer": "control.examples.wheel_fixture.template:evaluate",
+  "rounds": 2,
+  "population": 2,
+  "max_repairs": 1,
+  "cma": {"generations": 2, "population_size": 4, "simulation_batch_size": 2, "seed": 7}
+}

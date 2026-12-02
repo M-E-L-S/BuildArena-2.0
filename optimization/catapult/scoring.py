@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from buildarena.search import RunFailed
+
 
 @dataclass(frozen=True)
 class ScoreResult:
@@ -32,9 +34,13 @@ class ScoreResult:
         return asdict(self)
 
 
-def _rows(path: Path, guid: str) -> list[tuple[float, np.ndarray]]:
+def _rows(path: Path, guid: str, minimum: int) -> list[tuple[float, np.ndarray]]:
     result = []
-    with path.open(newline="", encoding="utf-8-sig") as stream:
+    try:
+        stream = path.open(newline="", encoding="utf-8-sig")
+    except FileNotFoundError as exc:
+        raise RunFailed(f"Missing telemetry file: {path}") from exc
+    with stream:
         for row in csv.DictReader(stream):
             if str(row.get("block_guid", "")).lower() != guid.lower():
                 continue
@@ -45,6 +51,9 @@ def _rows(path: Path, guid: str) -> list[tuple[float, np.ndarray]]:
                 continue
             if np.all(np.isfinite(values)) and math.isfinite(time):
                 result.append((time, values))
+    if len(result) < minimum:
+        raise RunFailed(f"Block {guid} has {len(result)} valid samples; need {minimum}",
+                        metrics={"block_guid": guid, "samples": len(result), "required_samples": minimum})
     result.sort(key=lambda item: item[0])
     return result
 
@@ -52,11 +61,10 @@ def _rows(path: Path, guid: str) -> list[tuple[float, np.ndarray]]:
 def _base_displacement(path: Path, guids: tuple[str, ...], *, peak: bool = False) -> float:
     displacements = []
     for guid in guids:
-        rows = _rows(path, guid)
-        if len(rows) >= 2:
-            origin = rows[0][1][[0, 2]]
-            samples = rows if peak else rows[-1:]
-            displacements.append(max(float(np.linalg.norm(pos[[0, 2]] - origin)) for _, pos in samples))
+        rows = _rows(path, guid, minimum=2)
+        origin = rows[0][1][[0, 2]]
+        samples = rows if peak else rows[-1:]
+        displacements.append(max(float(np.linalg.norm(pos[[0, 2]] - origin)) for _, pos in samples))
     return max(displacements, default=0.0)
 
 
@@ -71,11 +79,8 @@ def score_telemetry(
     """Score the first post-apex ground crossing, excluding later rolling/bounces."""
     config = dict(config or {})
     path = Path(telemetry_csv)
-    rows = _rows(path, projectile_guid)
+    rows = _rows(path, projectile_guid, minimum=3)
     failure_score = float(config.get("failure_score", -100.0))
-    if len(rows) < 3:
-        return ScoreResult(failure_score, False, False, 0.0, 0.0, 0.0, 0.0,
-                           _base_displacement(path, base_guids), None, len(rows))
 
     times = np.array([item[0] for item in rows])
     positions = np.array([item[1] for item in rows])
@@ -91,11 +96,13 @@ def score_telemetry(
     flight_end = len(positions)
     if strict:
         release_verified = False
-        holder_rows = _rows(path, holder_guid) if holder_guid else []
+        if not holder_guid:
+            raise RunFailed("Holder separation scoring requires a holder GUID")
+        holder_rows = _rows(path, holder_guid, minimum=2)
         # Discard all samples following the first ground contact, including bounces.
         contacts = np.flatnonzero(positions[:, 1] <= landing_height)
         flight_end = int(contacts[0]) if len(contacts) else len(positions)
-        if len(holder_rows) >= 2 and flight_end >= 4:
+        if flight_end >= 4:
             holder_times = np.array([t for t, _ in holder_rows])
             holder_positions = np.array([p for _, p in holder_rows])
             aligned = np.column_stack([

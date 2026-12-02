@@ -293,7 +293,8 @@ def _decode_cma(space, vary, anchor, point):
 
 def run_cma_batch(template: Template, output, *, generations: int, vary,
                   population_size: int | None = None, simulation_batch_size: int = 1,
-                  seed: int = 0, initial_sigma: float = 0.25) -> dict:
+                  seed: int = 0, initial_sigma: float = 0.25,
+                  baseline: Evaluation | None = None) -> dict:
     """Validate the default fixed model, then run at most one CMA-ES generation.
 
     ``vary`` is deliberately explicit: ordered structural integers are not
@@ -331,9 +332,15 @@ def run_cma_batch(template: Template, output, *, generations: int, vary,
             "version": 2, "algorithm": "cma-es", "template": template.key,
             "space": signature, "seed": seed, "cma_config": config,
         }
+        if baseline is not None:
+            if type(baseline.score) not in (int, float) or not isinstance(baseline.metrics, dict):
+                raise ValueError("Expected a numeric baseline score and a metrics object")
+            identity["baseline"] = json.loads(json.dumps(asdict(baseline), allow_nan=False))
         if path.exists():
             state = json.loads(path.read_text(encoding="utf-8"))
-            if any(state.get(key) != value for key, value in identity.items()):
+            if ("baseline" in state) != (baseline is not None) or any(
+                state.get(key) != value for key, value in identity.items()
+            ):
                 raise ValueError("Template, space, seed or CMA-ES configuration differs from this directory")
         else:
             state = {
@@ -356,8 +363,13 @@ def run_cma_batch(template: Template, output, *, generations: int, vary,
             checkpoint()
         total_budget = 1 + generations * initial.population
         if not trials:
-            selected = [(anchor, {"operator": "cma_validation", "generation": -1})]
-            _evaluate_wave(template, selected, root, state, 1, checkpoint)
+            policy = {"operator": "cma_validation", "generation": -1}
+            if baseline is None:
+                _evaluate_wave(template, [(anchor, policy)], root, state, 1, checkpoint)
+            else:
+                trials.append(dict(id=1, batch=1, params=anchor, policy=policy, generation=-1,
+                                   source="handoff", status="ok", **identity["baseline"]))
+                checkpoint()
             valid = state["trials"][-1]["status"] == "ok"
             stop = "validation_complete" if valid else "validation_failed"
             return {
@@ -423,13 +435,14 @@ def run_cma_batch(template: Template, output, *, generations: int, vary,
 
 def run_cma_search(template: Template, output, *, generations: int, vary,
                    population_size: int | None = None, simulation_batch_size: int = 1,
-                   seed: int = 0, initial_sigma: float = 0.25) -> dict:
+                   seed: int = 0, initial_sigma: float = 0.25,
+                   baseline: Evaluation | None = None) -> dict:
     """Continue validated CMA-ES generations until completion or Agent intervention."""
     while True:
         result = run_cma_batch(
             template, output, generations=generations, vary=vary,
             population_size=population_size, simulation_batch_size=simulation_batch_size,
-            seed=seed, initial_sigma=initial_sigma,
+            seed=seed, initial_sigma=initial_sigma, baseline=baseline,
         )
         if result["stop"] not in {"validation_complete", "generation_complete"}:
             return result
