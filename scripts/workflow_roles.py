@@ -149,9 +149,12 @@ async def consult(request, folder):
         for row in evidence["feedback"][-request["task"]["population"]:]:
             if row.get("static"):
                 static = read(row["static"])
-                row["static_evidence"] = {k: {field: report.get(field) for field in
-                    ("limitations", "evaluated_until_s", "first_obstruction", "stability")}
-                    for k, report in static["reports"].items()}
+                row["static_evidence"] = {
+                    k: report if report.get("status") == "inconclusive" else {
+                        field: report.get(field) for field in
+                        ("limitations", "evaluated_until_s", "first_obstruction", "stability")}
+                    for k, report in static["reports"].items()
+                }
             record = (row.get("metrics") or {}).get("recording")
             if record and record.get("path"):
                 manifest = Path(record["path"])
