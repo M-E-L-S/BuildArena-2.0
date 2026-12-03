@@ -40,6 +40,13 @@ def thinking_override(model: str) -> bool | None:
     return None if model == KIMI_MODEL else model in QWEN_MODELS
 
 
+def display_text(text: str, *, end: str = "\n") -> None:
+    # Console encoding must not change the model response used by the workflow.
+    if encoding := getattr(sys.stdout, "encoding", None):
+        text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+    print(text, end=end, flush=True)
+
+
 async def request_text(client, *, model: str, messages: list[dict], max_tokens: int) -> Completion:
     return await request_completion(client, model=model, messages=messages, max_tokens=max_tokens)
 
@@ -81,16 +88,16 @@ async def request_completion(
             part = getattr(delta, "reasoning_content", None)
             if display_stream and part and display_phase != "answer":
                 if display_phase is None:
-                    print("\n====================思考过程====================", flush=True)
+                    display_text("\n====================思考过程====================")
                     display_phase = "thinking"
-                print(part, end="", flush=True)
+                display_text(part, end="")
             if delta.content:
                 content.append(delta.content)
                 if display_stream:
                     if display_phase != "answer":
-                        print("\n====================完整回复====================", flush=True)
+                        display_text("\n====================完整回复====================")
                         display_phase = "answer"
-                    print(delta.content, end="", flush=True)
+                    display_text(delta.content, end="")
             if tools and part:
                 reasoning.append(part)
             for call in delta.tool_calls or []:

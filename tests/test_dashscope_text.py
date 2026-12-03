@@ -2,7 +2,7 @@
 
 import importlib.util
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +13,31 @@ from unittest.mock import AsyncMock
 
 @unittest.skipUnless(importlib.util.find_spec("openai"), "DashScope extra is required")
 class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_qwen_stream_keeps_unicode_content_when_stdout_is_gbk(self):
+        from scripts.check_dashscope import request_text
+
+        class Stream:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def __aiter__(self):
+                delta = SimpleNamespace(reasoning_content="\u2713", content='{"brief":"A\u2194B"}', tool_calls=[])
+                yield SimpleNamespace(model="qwen4-max",
+                                      choices=[SimpleNamespace(delta=delta, finish_reason="stop")])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=Stream()))))
+        raw = BytesIO()
+        with TextIOWrapper(raw, encoding="gbk", errors="strict") as output, redirect_stdout(output):
+            result = await request_text(client, model="qwen4-max", messages=[], max_tokens=32)
+            output.flush()
+            display = raw.getvalue().decode("gbk")
+        self.assertEqual(json.loads(result.content), {"brief": "A\u2194B"})
+        self.assertIn(r"\u2713", display)
+        self.assertIn(r"\u2194", display)
+
     async def test_qwen_truncated_tool_call_is_discarded_before_retry(self):
         from unittest.mock import patch
         from scripts.check_dashscope import Completion, QWEN_MODEL

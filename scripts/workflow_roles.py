@@ -27,7 +27,9 @@ PROMPTS = {
         'parent can be assigned for repair using its failure evidence. Use the goal, evidence, gain and '
         'previous failures. Read each improver_report, its scope, effects and next_check. '
         'Reinspect the cited trial if its interpretation is uncertain. Available checks are tipping, initial_intersections, first_obstruction '
-        'and over_limit. Select only warnings that require repair for this design. For a parent '
+        'and over_limit. Select only warnings that require repair for this design. '
+        'When shallow overlaps occur between attached pieces at their default mounts, inspect the specific pairs '
+        'and use initial_intersections as an observation unless evidence shows the overlap blocks the intended motion or assembly. For a parent '
         'needing repair set action to repair. Give concrete, distinct briefs. '
         'Use earlier measured results to distinguish exploration of different motions or supports from a '
         'parent variant testing one comparable change. In its brief cite the relevant observation and '
@@ -123,6 +125,20 @@ async def consult(request, folder):
                                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}}])
     if role == "planner":
         evidence["allowed_parent_ids"] = [row["candidate"] for row in request["feedback"]]
+        explore, variants = request["explore"], request["variants"]
+        instructions += (
+            f" The final slots array must contain exactly {explore + variants} objects: "
+            f"{explore} independent designs with parent set to JSON null, and "
+            f"{variants} variants with parent set to an ID from allowed_parent_ids. "
+            "Independent briefs start from a blank machine. Count both groups before returning the array."
+        )
+        if "invalid_plan" in request:
+            instructions += (
+                " The previous plan failed validation. Return a complete replacement slots array now. "
+                f"For this correction, write the {explore} independent slots first, then the {variants} "
+                "parent slots, with an explicit parent field in every object. Reassign excess parent slots "
+                "and rewrite their briefs as independent designs. Keep briefs concise."
+            )
         if "exploration_assignments" in request:
             from buildarena.block_identity import load_canonical_blocks
             blocks = load_canonical_blocks()
