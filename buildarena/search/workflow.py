@@ -109,7 +109,10 @@ def inspect(machine, controller, folder, task, checks):
         try:
             report = assess(machine, kind, **options)
         except (ValueError, KeyError, TypeError) as exc:
-            raise BuildRejected(f"Cannot assess {kind}: {exc}") from exc
+            if selected:
+                raise BuildRejected(f"Cannot assess {kind}: {exc}") from exc
+            reports[kind] = {"status": "inconclusive", "error": str(exc), "error_type": type(exc).__name__}
+            continue
         reports[kind] = report
         for rule in sorted(selected):
             if rule == "tipping":
@@ -250,8 +253,9 @@ def run_candidate(job):
                         receipt = {"identity": identity, **read(baseline_dir / "artifacts.json"), **asdict(result)}
                         save(handoff, receipt)
                 if receipt.get("status") == "run_error":
-                    if (task.get("repair_unscored_baseline") and revision < budget
-                            and receipt["metrics"].get("outcome")):
+                    outcome = receipt["metrics"].get("outcome")
+                    if (task.get("repair_unscored_baseline") and revision < budget and outcome
+                            and outcome not in ("missing_payload", "payload_tracking_ended")):
                         failure = {"reason": receipt["error"], "metrics": receipt["metrics"], "design": design,
                                    "directory": str(baseline_dir)}
                         save(refused, failure)

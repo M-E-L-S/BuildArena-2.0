@@ -130,6 +130,20 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(BuildRejected, "first_obstruction"):
                 workflow.inspect(machine, controller, self.root, self.task, ["first_obstruction"])
 
+    def test_observation_failure_still_reaches_scorer(self):
+        machine = build({"width": 1}, self.root)
+        controller = control({"pulse": .5}, machine, self.root)
+        self.task["observe"] = ["first_obstruction"]
+        with patch("buildarena.offline_physics.assess", side_effect=ValueError("geometry unavailable")):
+            result = workflow.inspect_and_score(machine, controller, self.root, self.task, [])
+            self.assertEqual(result.score, -.25)
+            report = workflow.read(self.root / "static.json")
+            self.assertEqual(report["issues"], [])
+            self.assertEqual(report["reports"]["collision"],
+                             {"status": "inconclusive", "error": "geometry unavailable", "error_type": "ValueError"})
+            with self.assertRaisesRegex(BuildRejected, "Cannot assess collision"):
+                workflow.inspect(machine, controller, self.root, self.task, ["first_obstruction"])
+
     def test_planner_requests_track_then_frame_before_dispatch(self):
         stage = self.root / "source"
         sim = stage / "baseline" / "simulation"
@@ -308,3 +322,24 @@ class WorkflowTests(unittest.TestCase):
             self.assertIsNone(result["best"])
             self.assertEqual(result["candidates"][0]["improver_report"]["evidence_quality"], "insufficient")
             score.assert_called_once()
+
+    def test_payload_tracking_failures_bypass_fixer_with_repair_budget(self):
+        task = {**self.task, "max_repairs": 1, "repair_unscored_baseline": True}
+        for outcome in ("missing_payload", "payload_tracking_ended"):
+            with self.subTest(outcome=outcome):
+                root = self.root / outcome
+                self.reply(workflow.run(task, root), "planner", {"slots": [{"checks": [], "brief": "Wheel"}]})
+                self.reply(workflow.run(task, root), "builder", {"template": self.spec, "params": {"design.width": 1}})
+                error = RunFailed("Payload data unavailable", metrics={"outcome": outcome})
+                with patch(__name__ + ".evaluate", side_effect=error) as score:
+                    pending = workflow.run(task, root)
+                    self.assertEqual(workflow.run(task, root), pending)
+                    req = self.reply(pending, "improver", {"vary": [], "report": {
+                        "finding": "Missing trajectory evidence", "next_check": "Inspect recorder",
+                        "evidence_quality": "insufficient", "evidence": [], "assessments": []}})
+                    self.assertEqual(req["remaining_generations"], 0)
+                    self.assertEqual(req["baseline"]["metrics"]["outcome"], outcome)
+                    candidate, = workflow.run(task, root)["candidates"]
+                    self.assertEqual(candidate["repairs"], 0)
+                    self.assertNotIn("score", candidate)
+                    score.assert_called_once()
