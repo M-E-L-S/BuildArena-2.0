@@ -13,6 +13,73 @@ from unittest.mock import AsyncMock
 
 @unittest.skipUnless(importlib.util.find_spec("openai"), "DashScope extra is required")
 class DashScopeTextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_qwen_planner_correction_asks_for_final_json_without_thinking(self):
+        from unittest.mock import patch
+        import httpx
+        from openai import AsyncOpenAI
+        from scripts import workflow_roles
+
+        plan = {"slots": [{"brief": "Independent wheel test", "parent": None, "checks": []}]}
+        request = {"role": "planner", "task": {"model": "qwen4-max", "population": 1}, "feedback": [],
+                   "explore": 1, "variants": 0, "invalid_plan": {}, "error": "Return exactly 1 slots."}
+
+        def reply(http_request):
+            body = json.loads(http_request.content)
+            self.assertIs(body["enable_thinking"], False)
+            self.assertTrue(body["stream"])
+            instructions = body["messages"][0]["content"]
+            self.assertIn("return only the slots object", instructions)
+            self.assertNotIn('Return {"inspect":[...]}', instructions)
+            chunk = {"id": "probe", "created": 1, "model": "qwen4-max", "object": "chat.completion.chunk",
+                     "choices": [{"index": 0, "delta": {"content": json.dumps(plan)}, "finish_reason": "stop"}]}
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                  text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+        client = AsyncOpenAI(api_key="offline", http_client=httpx.AsyncClient(transport=httpx.MockTransport(reply)))
+        with patch.dict(workflow_roles.os.environ, {workflow_roles.KEY_ENV: "offline"}), patch.object(
+            workflow_roles, "AsyncOpenAI", return_value=client
+        ), redirect_stdout(StringIO()):
+            self.assertEqual(await workflow_roles.consult(request, None), plan)
+
+    async def test_incomplete_qwen_stream_retries_once_with_fresh_content(self):
+        from httpx import RemoteProtocolError
+        from scripts.check_dashscope import request_text
+
+        class Stream:
+            def __init__(self, interrupted):
+                self.interrupted = interrupted
+                self.closed = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                self.closed = True
+
+            async def __aiter__(self):
+                text, finish = ('{"partial":', None) if self.interrupted else ('{"slots":[]}', "stop")
+                delta = SimpleNamespace(content=text, tool_calls=[])
+                yield SimpleNamespace(model="qwen4-max", choices=[SimpleNamespace(delta=delta, finish_reason=finish)])
+                if self.interrupted:
+                    raise RemoteProtocolError("incomplete chunked read")
+
+        for fails_twice in (False, True):
+            with self.subTest(fails_twice=fails_twice):
+                first, second = Stream(True), Stream(fails_twice)
+                create = AsyncMock(side_effect=[first, second])
+                client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+                with redirect_stdout(StringIO()) as output:
+                    if fails_twice:
+                        with self.assertRaises(RemoteProtocolError):
+                            await request_text(client, model="qwen4-max", messages=[], max_tokens=32)
+                    else:
+                        result = await request_text(client, model="qwen4-max", messages=[], max_tokens=32)
+                        self.assertEqual(json.loads(result.content), {"slots": []})
+                self.assertEqual(create.await_count, 2)
+                self.assertEqual(create.await_args_list[0], create.await_args_list[1])
+                self.assertTrue(first.closed and second.closed)
+                self.assertEqual(output.getvalue().count("Retrying this request once."), 1)
+
     async def test_qwen_stream_keeps_unicode_content_when_stdout_is_gbk(self):
         from scripts.check_dashscope import request_text
 

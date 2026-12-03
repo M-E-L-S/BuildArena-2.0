@@ -8,6 +8,7 @@ import warnings
 from dataclasses import dataclass
 from getpass import GetPassWarning, getpass
 
+from httpx import ReadError, ReadTimeout, RemoteProtocolError
 from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI
 
 
@@ -47,29 +48,45 @@ def display_text(text: str, *, end: str = "\n") -> None:
     print(text, end=end, flush=True)
 
 
-async def request_text(client, *, model: str, messages: list[dict], max_tokens: int) -> Completion:
-    return await request_completion(client, model=model, messages=messages, max_tokens=max_tokens)
+async def request_text(
+    client, *, model: str, messages: list[dict], max_tokens: int, thinking: bool | None = None,
+) -> Completion:
+    return await request_completion(client, model=model, messages=messages, max_tokens=max_tokens, thinking=thinking)
 
 
 async def request_completion(
     client, *, model: str, messages: list[dict], max_tokens: int, tools: list[dict] | None = None,
+    thinking: bool | None = None,
 ) -> Completion:
     stream = uses_stream(model)
-    thinking = thinking_override(model)
-    options = {"tools": tools, "tool_choice": "auto"} if tools else {}
+    thinking = thinking_override(model) if thinking is None else thinking
+    options = {
+        "model": model, "messages": messages, "max_tokens": max_tokens, "stream": stream,
+        "extra_body": None if thinking is None else {"enable_thinking": thinking},
+    }
+    if tools:
+        options.update(tools=tools, tool_choice="auto")
     if model == KIMI_MODEL:
         options["reasoning_effort"] = KIMI_REASONING_EFFORT
-    reply = await client.chat.completions.create(
-        model=model, messages=messages, max_tokens=max_tokens, stream=stream,
-        extra_body=None if thinking is None else {"enable_thinking": thinking}, **options,
-    )
     if not stream:
+        reply = await client.chat.completions.create(**options)
         choice = reply.choices[0] if reply.choices else None
         if choice is None:
             return Completion(reply.model or model, {}, None)
         message = choice.message.model_dump(exclude_none=True, include={"role", "content", "tool_calls", "reasoning_content"})
         return Completion(reply.model or model, message, choice.finish_reason)
 
+    for attempt in range(2):
+        reply = await client.chat.completions.create(**options)
+        try:
+            return await read_stream(reply, model=model, with_tools=bool(tools))
+        except (RemoteProtocolError, ReadError, ReadTimeout):
+            if attempt:
+                raise
+            display_text("\nDashScope stream interrupted while reading the reply. Retrying this request once.")
+
+
+async def read_stream(reply, *, model: str, with_tools: bool) -> Completion:
     content = []
     reasoning = []
     calls = {}
@@ -98,7 +115,7 @@ async def request_completion(
                         display_text("\n====================完整回复====================")
                         display_phase = "answer"
                     display_text(delta.content, end="")
-            if tools and part:
+            if with_tools and part:
                 reasoning.append(part)
             for call in delta.tool_calls or []:
                 entry = calls.setdefault(call.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})

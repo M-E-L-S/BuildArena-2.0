@@ -215,7 +215,8 @@ async def dispatch(session, call: dict, allowed: dict, report: dict, *, repair: 
     return tool_text(result), name in STRUCTURE_TOOLS and not result.isError
 
 
-async def design(session, client, tools, initial_state, report, preview, palette, brief="", *, model=MODEL, repair=False):
+async def design(session, client, tools, initial_state, report, preview, palette, brief="", *,
+                 model=MODEL, repair=False, requester=None):
     allowed = {
         tool["function"]["name"]: tool["function"]["parameters"].get("properties", {})
         for tool in tools
@@ -229,6 +230,7 @@ async def design(session, client, tools, initial_state, report, preview, palette
         {"role": "user", "content": initial_state + "\n" + brief},
     ]
     request_limit = REPAIR_REQUESTS if repair else MAX_REQUESTS
+    requester = requester or request_completion
     retry_truncated = False
     for turn in range(report.get("api_requests", 0) + 1, request_limit + 1):
         report["api_requests"] = turn
@@ -237,7 +239,7 @@ async def design(session, client, tools, initial_state, report, preview, palette
         budget = 8192 if uses_stream(model) else 2048
         if retry_truncated:
             budget *= 2
-        completion = await request_completion(
+        completion = await requester(
             client, model=model, messages=messages, tools=tools, max_tokens=budget,
         )
         seconds = perf_counter() - started
@@ -286,7 +288,7 @@ async def design(session, client, tools, initial_state, report, preview, palette
 async def run_design(
     client, run_dir: Path, report: dict, *, live_preview: bool = False, brief: str = "",
     source_history: Path | None = None, model: str = MODEL, continuing_build: bool = False,
-    preview_level: Path | None = None,
+    preview_level: Path | None = None, requester=None,
 ) -> None:
     canonical_blocks = load_canonical_blocks()
     palette = {block_id: canonical_blocks[block_id].name for block_id in ALLOWED_BLOCK_IDS}
@@ -322,7 +324,7 @@ async def run_design(
                         await preview.publish(session, report)
                     report["stop_reason"] = await design(
                         session, client, tools, initial_state, report, preview, palette, brief,
-                        model=model, repair=source_history is not None and not continuing_build,
+                        model=model, repair=source_history is not None and not continuing_build, requester=requester,
                     )
                 except APIStatusError as exc:
                     report["error"] = f"DashScope returned HTTP {exc.status_code} ({type(exc).__name__})."

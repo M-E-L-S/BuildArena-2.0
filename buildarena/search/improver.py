@@ -3,7 +3,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from . import Evaluation, _cma_configuration, run_cma_batch
-from .workflow import consult_with_reviews, digest, read, save
+from .workflow import consult_with_reviews, digest, enabled_static_rules, read, save
 
 
 def trial_evidence(trial):
@@ -107,7 +107,7 @@ def improve(stage, context, template, baseline, adapter):
         "inspections": {}, "reviews": []}
     if state["baseline_digest"] != digest(baseline):
         raise ValueError("Baseline changed during Improver search")
-    rules = set(task.get("observe", [])) | set(context["slot"]["checks"])
+    rules = enabled_static_rules(task).intersection(set(task.get("observe", [])) | set(context["slot"]["checks"]))
 
     while True:
         trials = state["trials"]

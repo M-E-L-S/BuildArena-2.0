@@ -3,6 +3,7 @@
   "model": "deepseek-v4.1-flash-1017",
   "build_mode": "interactive_mcp",
   "template_packaging": "bind_saved_history",
+  "verify_parent_variants": true,
   "exploration_frames": "scripts.catapult_frames:FRAME_BRIEFS",
   "allowed_blocks": [0, 1, 2, 5, 7, 9, 15, 16, 22, 30, 35, 36, 41, 63],
   "validate_machine": "control.tasks.catapult_workflow:validate_machine",
@@ -13,6 +14,7 @@
   "population": 10,
   "max_repairs": 1,
   "repair_unscored_baseline": true,
-  "observe": ["tipping", "initial_intersections", "first_obstruction", "over_limit"],
+  "observe": ["tipping", "first_obstruction", "over_limit"],
+  "disabled_static_rules": ["initial_intersections"],
   "cma": {"generations": 1, "population_size": 4, "simulation_batch_size": 5, "seed": 7}
 }
