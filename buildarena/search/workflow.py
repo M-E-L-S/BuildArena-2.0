@@ -495,7 +495,8 @@ def main():
     if args.live_preview:
         os.environ["BUILDARENA_WORKFLOW_PREVIEW"] = "all" if args.workers == 1 else "first"
     result = run(read(args.task), args.out, args.adapter, args.workers)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    # Keep piped JSON writable on Windows consoles using legacy code pages.
+    print(json.dumps(result, ensure_ascii=True, indent=2))
 
 
 if __name__ == "__main__":

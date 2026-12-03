@@ -328,6 +328,9 @@ async def run_design(
                     report["error"] = f"DashScope returned HTTP {exc.status_code} ({type(exc).__name__})."
                 except APIConnectionError as exc:
                     report["error"] = f"Could not reach DashScope ({type(exc).__name__})."
+                except UnicodeEncodeError:
+                    # A console failure is an interrupted session, not a failed build.
+                    raise
                 except ValueError as exc:
                     report["error"] = str(exc)
                 finally:

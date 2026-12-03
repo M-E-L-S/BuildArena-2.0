@@ -60,8 +60,14 @@ def validate_payload(machine) -> None:
     mount = boulder.start_point
     mount_matches = mount is not None and mount.local_id == holder.local_id and mount.color == HOLDER_CAGE_FACE
     seat_position = seat.center.virtual + boulder.root_offset * seat.normal.vec_abs.virtual
-    if not mount_matches or not np.allclose(boulder.geo.position.virtual, seat_position, rtol=0, atol=1e-4):
+    if not mount_matches:
         raise ValueError("Place the Boulder directly on the Bomb Holder's inner cage seat (f2).")
+    offset = boulder.geo.position.virtual - seat_position
+    if not np.allclose(offset, 0, rtol=0, atol=1e-4):
+        raise ValueError(
+            f"Boulder is mounted on Bomb Holder f2 but is displaced by {np.linalg.norm(offset):.6g} game units "
+            "from the default seat. Finish adjusting the Holder, then reattach the Boulder to f2."
+        )
 
 
 def inspect_trial_machine(bsg: Path, catalog: Path, *, require_payload: bool = False) -> tuple[str, list, dict | None, dict[str, str]]:
