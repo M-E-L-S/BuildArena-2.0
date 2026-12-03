@@ -87,6 +87,10 @@ def artifact(path):
 RULES = {"tipping", "initial_intersections", "first_obstruction", "over_limit"}
 
 
+def enabled_static_rules(task):
+    return RULES.difference(task.get("disabled_static_rules", []))
+
+
 def inspect(machine, controller, folder, task, checks):
     from buildarena.offline_physics import assess
     blocks = ET.parse(machine).findall("./Blocks/Block")
@@ -95,7 +99,9 @@ def inspect(machine, controller, folder, task, checks):
     if illegal or not blocks:
         issues.append({"rule": "allowed_blocks", "ids": illegal, "count": len(blocks)})
     reports = {}
-    observed = set(task.get("observe", [])) | set(checks)
+    enabled = enabled_static_rules(task)
+    checks = enabled.intersection(checks)
+    observed = enabled.intersection(set(task.get("observe", [])) | checks)
     for kind, rules in (("stability", {"tipping"}), ("collision", {"initial_intersections", "first_obstruction"}),
                         ("structure", {"over_limit"})):
         selected = rules.intersection(checks)
@@ -113,7 +119,7 @@ def inspect(machine, controller, folder, task, checks):
                 raise BuildRejected(f"Cannot assess {kind}: {exc}") from exc
             reports[kind] = {"status": "inconclusive", "error": str(exc), "error_type": type(exc).__name__}
             continue
-        reports[kind] = report
+        reports[kind] = {key: value for key, value in report.items() if key not in rules or key in enabled}
         for rule in sorted(selected):
             if rule == "tipping":
                 findings = [s for s in report.get("component_stability", [report["stability"]])
@@ -173,6 +179,20 @@ def run_candidate(job):
             verified_delivery()
         return read(done)
     context = {"task": task, "slot": slot, "candidate": folder.name}
+    parent = slot.get("parent_feedback")
+    snapshot = None
+    if task.get("verify_parent_variants") and parent and parent.get("best"):
+        from .parent_variant import snapshot_parent, verify_variant
+
+        try:
+            snapshot = snapshot_parent(folder, parent)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            feedback = {"candidate": folder.name, "status": "run_error",
+                        "reason": f"Cannot protect parent {slot['parent']}: {exc}",
+                        "slot": {k: v for k, v in slot.items() if k != "parent_feedback"}}
+            save(done, feedback)
+            return feedback
+        context["parent_snapshot"] = snapshot
     failure = None
     try:
         budget = task.get("max_repairs", 1)
@@ -207,6 +227,8 @@ def run_candidate(job):
                 identity = {"task": digest(task), "template": design["template"], "key": source.key, "params": params}
 
                 def evaluate(machine, controller, folder):
+                    if snapshot is not None:
+                        verify_variant(snapshot, machine, controller, folder, identity, slot.get("change_target"))
                     return inspect_and_score(machine, controller, folder, task, slot["checks"])
 
                 template = replace(source, space=space, evaluate=evaluate)
@@ -323,6 +345,11 @@ def run_candidate(job):
                     "reason": str(exc), "metrics": getattr(exc, "metrics", None) or {},
                     "design": design, "directory": str(stage)}
     feedback.update(candidate=folder.name, slot={k: v for k, v in slot.items() if k != "parent_feedback"})
+    if snapshot is not None:
+        feedback["parent_snapshot"] = str(folder / "parent_snapshot" / "manifest.json")
+        diff = Path(feedback.get("static") or stage / "baseline" / "static.json").with_name("parent_diff.json")
+        if diff.is_file():
+            feedback["parent_diff"] = str(diff)
     if record_delivery and delivery.exists():
         feedback["legal_machine"] = verified_delivery()
         if "score" not in feedback and feedback["legal_machine"].get("reason"):
@@ -374,7 +401,7 @@ def consult_with_reviews(folder, role, payload, archive, adapter):
             evidence.append({**result, "evidence_id": str(record)} if role == "improver" else result)
 
 
-def plan_error(plan, count, variants, parents):
+def plan_error(plan, count, variants, parents, verify_parent_variants=False):
     slots = plan.get("slots") if isinstance(plan, dict) else None
     if not isinstance(slots, list) or len(slots) != count:
         return f"Return exactly {count} slots."
@@ -390,6 +417,13 @@ def plan_error(plan, count, variants, parents):
             return f"Slot {number} has unknown parent {parent!r}. Use a previous-round candidate ID."
         if parent is None and slot.get("action") == "repair":
             return f"Repair slot {number} requires a previous-round parent."
+        if verify_parent_variants and "change_target" in slot:
+            from .parent_variant import valid_change_target
+
+            if parent is None or not parents[parent].get("best") or not valid_change_target(slot["change_target"]):
+                return (f"Slot {number} change_target needs a scored parent and kind machine, control, "
+                        "or relative_rotation with two distinct positive integer build IDs "
+                        "(block_id and reference_id).")
     if sum(slot.get("parent") is not None for slot in slots) != variants:
         return f"Use exactly {variants} parent slots and {count - variants} exploration slots."
     return None
@@ -400,7 +434,8 @@ def round_plan(directory, payload, parents, adapter):
     plan = plan_round(directory, payload, adapter)
     committed = directory / "plan.json"
     correction_sent = False
-    while error := plan_error(plan, payload["task"]["population"], payload["variants"], parents):
+    while error := plan_error(plan, payload["task"]["population"], payload["variants"], parents,
+                              payload["task"].get("verify_parent_variants", False)):
         if committed.exists() and read(committed) == plan:
             raise ValueError(f"Invalid dispatched plan: {error}")
         correction = {**payload, "invalid_plan": plan, "error": error, "allowed_parent_ids": list(parents)}
@@ -412,6 +447,9 @@ def round_plan(directory, payload, parents, adapter):
         plan, _ = consult_with_reviews(folder, "planner", correction, payload.get("feedback", []),
                                        None if correction_sent else adapter)
         correction_sent |= missing
+    if disabled := payload["task"].get("disabled_static_rules"):
+        return {**plan, "slots": [{**slot, "checks": [rule for rule in slot["checks"] if rule not in disabled]}
+                                  for slot in plan["slots"]]}
     return plan
 
 
@@ -421,8 +459,10 @@ def run(task, output, adapter=None, workers=1):
             raise ValueError(f"Expected positive {key}")
     if workers < 1 or task.get("max_repairs", 1) < 0 or not task["allowed_blocks"]:
         raise ValueError("Invalid workers, repair budget or block palette")
-    if set(task.get("observe", [])) - RULES:
-        raise ValueError("Unknown observation rule")
+    if set(task.get("disabled_static_rules", [])) - RULES:
+        raise ValueError("Unknown disabled static rule")
+    if set(task.get("observe", [])) - enabled_static_rules(task):
+        raise ValueError("Unknown or disabled observation rule")
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(root / "workflow.sqlite", timeout=0)) as lock:

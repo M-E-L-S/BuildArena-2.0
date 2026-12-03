@@ -22,7 +22,9 @@ def starting_history(request, folder):
         return Path(previous["mcp_history"])
     parent = request["slot"].get("parent_feedback") or {}
     source = previous or parent.get("design", {})
-    if not previous and parent.get("best"):
+    if request.get("parent_snapshot") and (not previous or not source.get("template")):
+        source = request["parent_snapshot"]["identity"]
+    elif not previous and parent.get("best"):
         source = read(parent["best"])["identity"]
     if not source.get("template"):
         return None
@@ -34,7 +36,7 @@ def starting_history(request, folder):
     return path
 
 
-async def build(request, folder, client, model):
+async def build(request, folder, client, model, requester=None):
     record = folder / "mcp_build.json"
     if record.is_file():
         return read(record)
@@ -67,6 +69,11 @@ async def build(request, folder, client, model):
     )
     if source:
         brief += "\n当前候选的历史已恢复。根据工具返回的实际状态继续搭建、修正或保留结构。"
+    if request.get("parent_snapshot"):
+        brief += "\n这是有分父代的变体。保留无关的框架、动力件与控制方式，只实施本名额的改动。"
+        if target := request["slot"].get("change_target"):
+            brief += "\n程序会核对实际改动目标 " + json.dumps(target, ensure_ascii=False)
+        brief += "\n交付前说明实际改动的方块 ID 或控制事件。程序会在仿真前核对导出的结构与控制。"
     if failure:
         brief += "\n针对退回证据选择一项可核对的局部修正，保留已满足的座位、连接和框架要求。"
         brief += "\n上一修订的反馈：" + json.dumps({k: failure[k] for k in ("reason", "metrics") if k in failure},
@@ -81,7 +88,8 @@ async def build(request, folder, client, model):
         try:
             await design_once.run_design(client, directory, report, brief=brief, model=model, source_history=source,
                                          continuing_build=True, live_preview=visible,
-                                         preview_level=PROJECT_ROOT / "control/flat_level/BuildArenaSuperflat.blv")
+                                         preview_level=PROJECT_ROOT / "control/flat_level/BuildArenaSuperflat.blv",
+                                         requester=requester)
         except (McpError, ExceptionGroup) as exc:
             log = directory / "mcp.log"
             detail = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-12:]) if log.is_file() else ""

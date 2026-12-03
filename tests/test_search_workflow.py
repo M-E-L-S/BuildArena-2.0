@@ -144,6 +144,22 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(BuildRejected, "Cannot assess collision"):
                 workflow.inspect(machine, controller, self.root, self.task, ["first_obstruction"])
 
+    def test_disabled_initial_intersections_are_removed_from_checks_and_report(self):
+        self.task.update(disabled_static_rules=["initial_intersections"], observe=["first_obstruction"])
+        self.reply(self.advance(), "planner", {"slots": [
+            {"brief": "Wheel", "checks": ["initial_intersections", "first_obstruction"]}]})
+        pending = self.advance()
+        request = workflow.read(pending["requests"][0])
+        self.assertEqual(request["slot"]["checks"], ["first_obstruction"])
+
+        machine = build({"width": 1}, self.root)
+        controller = control({"pulse": .5}, machine, self.root)
+        report = {"initial_intersections": [{"blocks": [0, 1], "depth": .005}], "first_obstruction": None}
+        with patch("buildarena.offline_physics.assess", return_value=report):
+            workflow.inspect(machine, controller, self.root, self.task, ["initial_intersections"])
+        self.assertEqual(workflow.read(self.root / "static.json"),
+                         {"issues": [], "reports": {"collision": {"first_obstruction": None}}})
+
     def test_planner_requests_track_then_frame_before_dispatch(self):
         stage = self.root / "source"
         sim = stage / "baseline" / "simulation"

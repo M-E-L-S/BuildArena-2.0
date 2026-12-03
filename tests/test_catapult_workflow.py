@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from buildarena.search import Evaluation, RunFailed
 from buildarena.search import workflow
+from buildarena.search.history_template import from_history
 from control.tasks import catapult_workflow as catapult
 
 
@@ -31,6 +32,74 @@ def roles(request, folder):
 
 
 class CatapultWorkflowTests(unittest.TestCase):
+    def test_protected_parent_rejects_no_op_and_verifies_actual_rotation(self):
+        from scripts.workflow_mcp_build import starting_history
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "parent"
+            parent.mkdir()
+            template = Path(roles({"role": "builder"}, parent)["template"])
+            original = workflow.read(template)
+            original["history"].pop()
+            original["history"][1]["params"]["new_block"] = "Log"
+            workflow.save(template, original)
+            source = from_history(template, None)
+            machine = source.build({"offset": 0.5}, parent)
+            control = source.control({}, machine, parent)
+            receipt = parent / "best.json"
+            identity = {"template": str(template), "key": source.key, "params": {"design.offset": 0.5}}
+            workflow.save(receipt, {"identity": identity, "machine": workflow.artifact(machine),
+                                    "controller": workflow.artifact(control), "score": 15})
+            target = {"kind": "relative_rotation", "block_id": 2, "reference_id": 1}
+            slot = {"brief": "Twist the arm", "checks": [], "parent": "r001-001", "change_target": target,
+                    "parent_feedback": {"candidate": "r001-001", "best": str(receipt)}}
+            task = {"verify_parent_variants": True, "max_repairs": 1,
+                    "scorer": "control.tasks.catapult_workflow:evaluate"}
+            folder = root / "r002-001"
+            job = folder, task, slot, None
+            request = Path(workflow.run_candidate(job)["pending"])
+            payload = workflow.read(request)
+            snapshot = payload["parent_snapshot"]
+            self.assertEqual(snapshot["identity"]["params"], identity["params"])
+            self.assertNotEqual(snapshot["identity"]["template"], str(template))
+            restored = workflow.read(starting_history(payload, request.parent))
+            self.assertEqual(restored[0]["params"]["init_shift"][0], 0.5)
+
+            clone = root / "clone.json"
+            workflow.save(clone, {**original, "notes": "Text and generated GUIDs differ"})
+            workflow.save(request.with_name("reply.json"), {"request_id": payload["request_id"],
+                          "answer": {"template": str(clone), "params": identity["params"]}})
+            with patch.object(workflow, "inspect_and_score", side_effect=AssertionError("no-op was evaluated")):
+                fixer = Path(workflow.run_candidate(job)["pending"])
+            self.assertEqual(fixer.parent.name, "fixer")
+            self.assertIn("same exported machine and controls", workflow.read(fixer)["previous_failure"]["reason"])
+            comparison = workflow.read(folder / "revision-0/baseline/parent_diff.json")
+            self.assertFalse(comparison["machine_changed"])
+            self.assertFalse(comparison["controls_changed"])
+
+            rotated = root / "rotated.json"
+            history = restored + [{"op": "twist_block", "params": {"block_id": 2, "angle": 30}}]
+            workflow.save(rotated, {**original, "history": history, "space": {}})
+            workflow.save(fixer.with_name("reply.json"), {"request_id": workflow.read(fixer)["request_id"],
+                          "answer": {"template": str(rotated)}})
+
+            def scored(machine, controller, directory, task, checks):
+                workflow.save(directory / "artifacts.json", {"machine": workflow.artifact(machine),
+                              "controller": workflow.artifact(controller)})
+                return Evaluation(16, {})
+
+            with patch.object(workflow, "inspect_and_score", side_effect=scored) as score:
+                result = workflow.run_candidate(job)
+                self.assertIn("pending", result)
+                score.assert_called_once()
+            comparison = workflow.read(folder / "revision-1/baseline/parent_diff.json")
+            self.assertTrue(comparison["target_result"]["matched"])
+            self.assertAlmostEqual(comparison["target_result"]["relative_angle_change_deg"], 30, places=5)
+            self.assertEqual(comparison["block_changes"], [{"build_id": 2, "change": "modified", "fields": ["rotation"]}])
+            for original_artifact in snapshot["originals"].values():
+                self.assertEqual(workflow.artifact(original_artifact["path"])["sha256"], original_artifact["sha256"])
+
     def test_legacy_run_stops_after_repair_budget_without_a_legal_machine(self):
         task = workflow.read(catapult.LEVEL.parents[1] / "tasks/catapult_workflow.json")
         task.update(rounds=1, population=1, require_legal_delivery=True)

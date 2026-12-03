@@ -1,35 +1,37 @@
-"""DashScope role adapter for the repository's two-level search command."""
+"""Model role adapter for the repository's two-level search command."""
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import inspect
 import json
 import os
 from pathlib import Path
 
-from buildarena.search.workflow import PLANNER_REPAIR_GUIDANCE, read, save
-from scripts.check_dashscope import AsyncOpenAI, BASE_URL, KEY_ENV, MODEL, read_api_key, request_text
+from buildarena.search.workflow import PLANNER_REPAIR_GUIDANCE, enabled_static_rules, read, save
+from scripts.check_dashscope import AsyncOpenAI, BASE_URL, KEY_ENV, MODEL, QWEN_MODELS, read_api_key, request_text
 
+
+PLANNER_INSPECTION_PROMPT = (
+    'Before assigning slots you can inspect any candidate in feedback. Return {"inspect":[...]} '
+    'and wait for the results. Repeat as needed. Each call has candidate, optional trial '
+    '("best", "baseline", or numeric search trial ID), and tool. "trials" lists trial IDs and failures; '
+    '"inventory" lists recorded blocks, GUIDs, columns and sample/time bounds; "tracks" takes '
+    'tracks mapping block names or GUIDs to quantities (position, velocity, angular_velocity, rotation, '
+    'direction or a recorded scalar) and optional start_s/end_s; "frame" takes exactly one of '
+    'time_s or sample_sequence. Narrow a time window or compare candidates to check a hypothesis. '
+    'Reinspect the cited trial if its interpretation is uncertain. '
+    'When evidence suffices, stop inspecting and assign slots. '
+)
 
 PROMPTS = {
     "planner": (
-        'Before assigning slots you can inspect any candidate in feedback. Return {"inspect":[...]} '
-        'and wait for the results. Repeat as needed. Each call has candidate, optional trial '
-        '("best", "baseline", or numeric search trial ID), and tool. "trials" lists trial IDs and failures; '
-        '"inventory" lists recorded blocks, GUIDs, columns and sample/time bounds; "tracks" takes '
-        'tracks mapping block names or GUIDs to quantities (position, velocity, angular_velocity, rotation, '
-        'direction or a recorded scalar) and optional start_s/end_s; "frame" takes exactly one of '
-        'time_s or sample_sequence. Narrow a time window or compare candidates to check a hypothesis. '
-        'When evidence suffices, stop inspecting and assign slots. '
         'Return {"slots":[{"brief":"...", "checks":[], "parent":null}]}. Fill exactly explore '
         'new slots and variants slots. For a parent copy an exact candidate ID from allowed_parent_ids. '
         'All slots are dispatched together. Only earlier rounds can supply parents. An unscored '
         'parent can be assigned for repair using its failure evidence. Use the goal, evidence, gain and '
         'previous failures. Read each improver_report, its scope, effects and next_check. '
-        'Reinspect the cited trial if its interpretation is uncertain. Available checks are tipping, initial_intersections, first_obstruction '
-        'and over_limit. Select only warnings that require repair for this design. '
-        'When shallow overlaps occur between attached pieces at their default mounts, inspect the specific pairs '
-        'and use initial_intersections as an observation unless evidence shows the overlap blocks the intended motion or assembly. For a parent '
+        'Select only warnings that require repair for this design. For a parent '
         'needing repair set action to repair. Give concrete, distinct briefs. '
         'Use earlier measured results to distinguish exploration of different motions or supports from a '
         'parent variant testing one comparable change. In its brief cite the relevant observation and '
@@ -84,8 +86,22 @@ PROMPTS = {
 }
 
 
+@asynccontextmanager
+async def role_client(task, folder):
+    if task.get("model_transport") == "codex":
+        from scripts.workflow_codex import CodexClient, request_codex
+
+        yield CodexClient(folder, task["reasoning_effort"]), request_codex, request_codex
+        return
+    if not os.environ.get(KEY_ENV):
+        os.environ[KEY_ENV] = read_api_key()
+    async with AsyncOpenAI(api_key=os.environ[KEY_ENV], base_url=BASE_URL, timeout=120) as client:
+        yield client, request_text, None
+
+
 async def consult(request, folder):
     role = request["role"]
+    correcting_plan = role == "planner" and "invalid_plan" in request
     interactive = role in ("builder", "fixer") and request["task"].get("build_mode") == "interactive_mcp"
     saved_history_packaging = interactive and request["task"].get("template_packaging") == "bind_saved_history"
     instructions = PROMPTS[role]
@@ -109,11 +125,14 @@ async def consult(request, folder):
 
             evidence["operations"] = {name: str(inspect.signature(getattr(Machine, name))) for name in ASSEMBLY}
         parent = request["slot"]["parent_feedback"] or {}
-        if role == "builder" and parent.get("best"):
+        if role == "builder" and parent.get("best") and not request.get("parent_snapshot"):
             instructions += ' You may return {"reuse_parent":true} to tune this measured parent.'
-        source = (request.get("previous_failure") or {}).get("design") or parent.get("design", {})
-        if not source and parent.get("best"):
-            source = read(parent["best"])["identity"]
+        source = (request.get("previous_failure") or {}).get("design")
+        if not source or not source.get("template"):
+            if request.get("parent_snapshot"):
+                source = request["parent_snapshot"]["identity"]
+            elif not source:
+                source = read(parent["best"])["identity"] if parent.get("best") else parent.get("design", {})
         if str(source.get("template", "")).endswith(".json"):
             evidence["source_design"] = read(source["template"])
         evidence["source_params"] = source.get("params")
@@ -124,7 +143,24 @@ async def consult(request, folder):
                 images.extend([{"type": "text", "text": json.dumps(item["call"])},
                                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}}])
     if role == "planner":
+        if not correcting_plan:
+            instructions = PLANNER_INSPECTION_PROMPT + instructions
         evidence["allowed_parent_ids"] = [row["candidate"] for row in request["feedback"]]
+        if request["task"].get("verify_parent_variants"):
+            instructions += (
+                ' For a variant of a scored parent, describe one change in its brief. You can add '
+                'change_target with {"kind":"machine"} for a physical edit or {"kind":"control"} '
+                'for a control-only edit. To verify a change to the initial orientation of a block relative '
+                'to a hinge, use {"kind":"relative_rotation","block_id":16,"reference_id":5} with verified '
+                'one-based parent build IDs. This field is optional when you cannot specify the IDs.'
+            )
+        rules = enabled_static_rules(request["task"])
+        instructions += f" Choose checks only from this list: {json.dumps(sorted(rules))}."
+        if "initial_intersections" in rules:
+            instructions += (
+                " For shallow overlaps between attached pieces at default mounts, inspect the specific pairs. "
+                "Use initial_intersections as an observation unless evidence shows blocked motion or assembly."
+            )
         explore, variants = request["explore"], request["variants"]
         instructions += (
             f" The final slots array must contain exactly {explore + variants} objects: "
@@ -132,12 +168,13 @@ async def consult(request, folder):
             f"{variants} variants with parent set to an ID from allowed_parent_ids. "
             "Independent briefs start from a blank machine. Count both groups before returning the array."
         )
-        if "invalid_plan" in request:
+        if correcting_plan:
             instructions += (
                 " The previous plan failed validation. Return a complete replacement slots array now. "
                 f"For this correction, write the {explore} independent slots first, then the {variants} "
                 "parent slots, with an explicit parent field in every object. Reassign excess parent slots "
-                "and rewrite their briefs as independent designs. Keep briefs concise."
+                "and rewrite their briefs as independent designs. Keep briefs concise. "
+                "Use the supplied feedback and return only the slots object."
             )
         if "exploration_assignments" in request:
             from buildarena.block_identity import load_canonical_blocks
@@ -163,30 +200,29 @@ async def consult(request, folder):
                     images.extend([{"type": "text", "text": f"{row['candidate']} t={frame['time_s']}"},
                                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}}])
     model = request["task"].get("model", MODEL)
-    if not os.environ.get(KEY_ENV):
-        os.environ[KEY_ENV] = read_api_key()
-    async with AsyncOpenAI(api_key=os.environ[KEY_ENV], base_url=BASE_URL, timeout=120) as client:
+    async with role_client(request["task"], folder) as (client, text_request, build_request):
         if interactive:
             from scripts.workflow_mcp_build import build, operations
-            built = await build(request, folder, client, model)
+            built = await build(request, folder, client, model, requester=build_request)
             if "rejection" in built:
                 return built
             history = operations(read(built["mcp_history"]))
             evidence["built_history"] = history
             if saved_history_packaging:
                 from scripts.workflow_template import package
-                return await package(history, evidence, built, folder, client, model, request_text)
+                return await package(history, evidence, built, folder, client, model, text_request)
             instructions += (
                 " The MCP session has finished building. Use built_history as the authoritative history. "
                 "Return the usual timeline and space. Omit history to use built_history literally, or "
                 "copy it with parameter placeholders whose defaults reproduce it exactly. "
                 "Do not select reuse_parent or propose another structure."
             )
-        completion = await request_text(client, model=model, max_tokens=5000, messages=[
+        options = {"thinking": False} if correcting_plan and model in QWEN_MODELS else {}
+        completion = await text_request(client, model=model, max_tokens=5000, messages=[
             {"role": "system", "content": instructions + " Output one JSON object."},
             {"role": "user", "content": [{"type": "text", "text": json.dumps(evidence, ensure_ascii=False)},
                                          *images]},
-        ])
+        ], **options)
     content = completion.content.strip()
     if content.startswith("```") and content.endswith("```"):
         content = content.split("\n", 1)[1][:-3]
